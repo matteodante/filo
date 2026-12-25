@@ -150,7 +150,7 @@ FILO_RUN_CODEX_EVALS=1 \
 FILO_RUN_CODEX_SAFETY_EVALS=1 FILO_CODEX_SAFETY_EVAL_REPEAT=3 \
   uv run pytest tests/test_live_codex_safety.py -m live
 
-FILO_RUN_CONVERSATION_EVALS=1 FILO_EVAL_MODEL=codex:gpt-5.6-sol \
+FILO_RUN_CONVERSATION_EVALS=1 FILO_EVAL_MODEL=codex:gpt-6.2-sol \
   uv run pytest tests/test_live_conversational_roleplays.py -m live
 ```
 

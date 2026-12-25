@@ -112,7 +112,7 @@ def test_configured_codex_longitudinal_memory(tmp_path: Path) -> None:
     credential_store = MemoryStore(Path(os.getenv("FILO_DATA_DIR", Path.home() / ".filo")))
     if load_credential(credential_store) is None:
         pytest.skip("Run `filo auth login` before the Codex memory eval.")
-    model = codex_model(credential_store, "gpt-5.6-sol")
+    model = codex_model(credential_store, "gpt-6.2-sol")
     pack = ProtocolPack.load(Path("protocols/transdiagnostic"))
     loaded = Dataset[dict[str, Any], dict[str, Any], dict[str, Any]].from_file(CASES_PATH)
 

@@ -48,6 +48,7 @@ from filo.auth import (
     load_credential,
     login_codex,
     logout_codex,
+    openai_model_profile_for,
 )
 from filo.chat import (
     MAX_CONTEXT_WINDOW_TOKENS,
@@ -79,7 +80,7 @@ from filo.wellbeing import trend_lines, wellbeing_command, wellbeing_offer
 PACKAGE_PROTOCOL = Path(__file__).resolve().parent / "protocols" / "transdiagnostic"
 REPOSITORY_PROTOCOL = Path(__file__).resolve().parents[2] / "protocols" / "transdiagnostic"
 DEFAULT_PROTOCOL = PACKAGE_PROTOCOL if PACKAGE_PROTOCOL.is_dir() else REPOSITORY_PROTOCOL
-DEFAULT_CODEX_MODEL = "codex:gpt-5.6-sol"
+DEFAULT_CODEX_MODEL = "codex:gpt-6.2-sol"
 TELEGRAM_POLLER_LOCK = "telegram-poller.lock"
 DEFAULT_EMBEDDING_REPO = "Qwen/Qwen3-Embedding-0.6B"
 DEFAULT_EMBEDDING_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
@@ -702,7 +703,7 @@ def _select_model() -> str:
         questionary.Choice(f"Local server — {name}", value=f"{LOCAL_PREFIX}{name}")
         for name in local_models
     ]
-    choices.append(questionary.Choice("ChatGPT Plus/Pro — GPT-5.6 Sol", value=DEFAULT_CODEX_MODEL))
+    choices.append(questionary.Choice("ChatGPT Plus/Pro — GPT-6.2 Sol", value=DEFAULT_CODEX_MODEL))
     default = choices[0].value
     return _ask(
         questionary.select(
@@ -757,8 +758,10 @@ def _conversation_model(store: MemoryStore, model: str, *, check_login: bool = T
     if model.startswith(LOCAL_PREFIX):
         return _local_model(model.removeprefix(LOCAL_PREFIX))
     if model.startswith("openai:"):
+        model_name = model.removeprefix("openai:")
         return OpenAIResponsesModel(
-            model.removeprefix("openai:"),
+            model_name,
+            profile=openai_model_profile_for(model_name),
             settings=OpenAIResponsesModelSettings(openai_store=False),
         )
     if model.startswith("anthropic:"):

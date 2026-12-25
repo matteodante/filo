@@ -729,7 +729,7 @@ its native per-user background service or task after the encrypted configuration
 Hugging Face telemetry and implicit credential sending are disabled before importing its client.
 Conversation-time embedding loads use only the verified local revision.
 
-After `filo auth login`, omitting `--model` selects `codex:gpt-5.6-sol`. An explicit model can be
+After `filo auth login`, omitting `--model` selects `codex:gpt-6.2-sol`. An explicit model can be
 selected with `--model codex:<model-id>`. Access and refresh tokens are encrypted in the same local
 store and are never included in exports. Conversation requests use PydanticAI's `openai-codex`
 model, `OpenAICodexModel`, which carries the Codex wire dialect (streaming, `store=false`, the
@@ -868,7 +868,7 @@ token or pairing, or an invalid token. Anything else would make a background ser
 the same failure, so the listener starts anyway and each turn reports the fix through the failure
 notice:
 - a missing login is checked per turn, not at startup;
-- no saved model falls back to `codex:gpt-5.6-sol`;
+- no saved model falls back to `codex:gpt-6.2-sol`;
 - the embedding model resolves on first use. Until setup records it and the files are present,
   every use raises the setup notice, and the running listener recovers once
   `filo memory model install` completes.

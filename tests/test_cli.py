@@ -62,7 +62,7 @@ def test_guided_setup_advertises_only_the_supported_chatgpt_provider(
     choices = captured["choices"]
     assert isinstance(choices, list)
     assert [(choice.title, choice.value) for choice in choices] == [
-        ("ChatGPT Plus/Pro — GPT-5.6 Sol", DEFAULT_CODEX_MODEL)
+        ("ChatGPT Plus/Pro — GPT-6.2 Sol", DEFAULT_CODEX_MODEL)
     ]
 
 
@@ -84,7 +84,7 @@ def test_guided_setup_offers_a_reachable_local_server_before_chatgpt(
     assert [(choice.title, choice.value) for choice in choices] == [
         ("Local server — small", "local:small"),
         ("Local server — large", "local:large"),
-        ("ChatGPT Plus/Pro — GPT-5.6 Sol", DEFAULT_CODEX_MODEL),
+        ("ChatGPT Plus/Pro — GPT-6.2 Sol", DEFAULT_CODEX_MODEL),
     ]
     assert captured["default"] == "local:small"
 
@@ -225,6 +225,18 @@ def test_openai_responses_storage_is_disabled(
 
     assert isinstance(model, OpenAIResponsesModel)
     assert model.settings["openai_store"] is False
+
+
+def test_openai_gpt_6_2_sol_keeps_encrypted_reasoning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    model = _conversation_model(MemoryStore(tmp_path), "openai:gpt-6.2-sol")
+
+    assert isinstance(model, OpenAIResponsesModel)
+    assert model.profile.get("openai_supports_reasoning") is True
+    assert model.profile.get("openai_supports_encrypted_reasoning_content") is True
 
 
 def test_anthropic_requests_stay_within_the_output_reserve(

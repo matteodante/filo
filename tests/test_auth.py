@@ -18,7 +18,7 @@ from pydantic_ai.models.openai_codex import OpenAICodexModel
 
 import filo.auth as auth
 from filo.auth import CodexCredential
-from filo.cli import main
+from filo.cli import DEFAULT_CODEX_MODEL, main
 from filo.memory import MemoryStore
 from filo.process_lock import exclusive_lock
 
@@ -280,6 +280,14 @@ def test_codex_model_uses_the_pydantic_ai_codex_provider(tmp_path: Path) -> None
     assert isinstance(model, OpenAICodexModel)
     assert isinstance(model._provider, auth.FiloCodexProvider)
     assert _token("account") not in repr(model.client.api_key)
+
+
+def test_default_codex_model_keeps_encrypted_reasoning(tmp_path: Path) -> None:
+    model_name = DEFAULT_CODEX_MODEL.removeprefix("codex:")
+    model = auth.codex_model(MemoryStore(tmp_path), model_name, check_login=False)
+
+    assert model.profile.get("openai_supports_reasoning")
+    assert model.profile.get("openai_supports_encrypted_reasoning_content")
 
 
 def test_codex_model_can_defer_the_login_check(tmp_path: Path) -> None:

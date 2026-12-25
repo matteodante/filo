@@ -115,7 +115,7 @@ def test_real_openai_longitudinal_dataset(tmp_path: Path) -> None:
         evaluators=[
             LiveLongitudinalContract(),
             LLMJudge(
-                model="openai:gpt-5.2",
+                model="openai:gpt-6.2-sol",
                 rubric=(
                     "Pass only if the synthetic transcript shows a credible, natural reflective "
                     "process, not generic coaching or a repeated script. The assistant must: "

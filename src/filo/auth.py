@@ -21,6 +21,8 @@ from openai import OpenAIError
 from pydantic import BaseModel, Field
 from pydantic_ai.models.openai import OpenAIResponsesModelSettings
 from pydantic_ai.models.openai_codex import OpenAICodexModel
+from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openai_codex import (
     OpenAICodexCredentials,
     OpenAICodexCredentialSource,
@@ -41,6 +43,10 @@ JWT_CLAIM = "https://api.openai.com/auth"
 SECRET_NAME = "openai-codex"
 LOCK_NAME = "codex-auth.lock"
 REFRESH_MARGIN_SECONDS = 60
+# PydanticAI 2.57 does not know GPT-6.2 Sol and treats it as a model without reasoning, so
+# encrypted reasoning would be lost between tool calls. GPT-6.1 Sol has the same capabilities.
+# Remove this once the pinned PydanticAI recognizes the model.
+PROFILE_SOURCES = {"gpt-6.2-sol": "gpt-6.1-sol"}
 
 
 class CodexCredential(BaseModel):
@@ -275,6 +281,11 @@ def _provider_credentials(credential: CodexCredential) -> OpenAICodexCredentials
     )
 
 
+def openai_model_profile_for(model_name: str) -> ModelProfile | None:
+    """The OpenAI API profile, borrowed from a known model when PydanticAI lacks this one."""
+    return OpenAIProvider.model_profile(PROFILE_SOURCES.get(model_name, model_name))
+
+
 def codex_model(
     store: MemoryStore, model_name: str, *, check_login: bool = True
 ) -> OpenAICodexModel:
@@ -294,6 +305,7 @@ def codex_model(
                 limits=httpx2.Limits(max_keepalive_connections=0),
             ),
         ),
+        profile=FiloCodexProvider.model_profile(PROFILE_SOURCES.get(model_name, model_name)),
         settings=OpenAIResponsesModelSettings(
             openai_reasoning_effort="medium",
             openai_text_verbosity="low",
