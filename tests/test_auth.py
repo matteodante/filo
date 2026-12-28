@@ -576,8 +576,13 @@ def test_token_source_is_a_pydantic_ai_credential_source(tmp_path: Path) -> None
 def test_the_codex_auth_flow_still_calls_the_overridden_hook() -> None:
     # FiloCodexProvider keeps #49's guarantees by overriding this private hook. If a PydanticAI
     # upgrade stops calling it, the built-in in-memory refresh would run instead: fail here.
-    from pydantic_ai.providers.openai_codex import OpenAICodexProvider, _OpenAICodexAuth
+    from pydantic_ai.providers._oauth_provider import (
+        OAuthCredentialsAuth,
+        OAuthCredentialsProvider,
+    )
+    from pydantic_ai.providers.openai_codex import OpenAICodexProvider
 
-    assert "_prepare_request_credentials" in inspect.getsource(_OpenAICodexAuth.async_auth_flow)
-    assert "_prepare_request_credentials" in vars(OpenAICodexProvider)
+    assert issubclass(OpenAICodexProvider, OAuthCredentialsProvider)
+    assert "_prepare_request_credentials" in inspect.getsource(OAuthCredentialsAuth.async_auth_flow)
+    assert "_prepare_request_credentials" in vars(OAuthCredentialsProvider)
     assert "_prepare_request_credentials" in vars(auth.FiloCodexProvider)

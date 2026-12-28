@@ -48,7 +48,7 @@ def install(
         path = home / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         log_path = data_dir / "filo-telegram.log"
-        domain = f"gui/{os.getuid()}"
+        domain = f"gui/{_posix_uid()}"
         current = runner(
             ["launchctl", "print", f"{domain}/{SERVICE_LABEL}"],
             capture_output=True,
@@ -128,14 +128,14 @@ def uninstall(
         path = home / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
         # Booted out whenever launchd holds it, including a job throttled between crashes.
         loaded = runner(
-            ["launchctl", "print", f"gui/{os.getuid()}/{SERVICE_LABEL}"],
+            ["launchctl", "print", f"gui/{_posix_uid()}/{SERVICE_LABEL}"],
             capture_output=True,
             text=True,
         )
         if loaded.returncode == 0:
             _run(
                 runner,
-                ["launchctl", "bootout", f"gui/{os.getuid()}/{SERVICE_LABEL}"],
+                ["launchctl", "bootout", f"gui/{_posix_uid()}/{SERVICE_LABEL}"],
             )
     elif platform.startswith("linux"):
         path = home / ".config" / "systemd" / "user" / SYSTEMD_UNIT
@@ -171,7 +171,7 @@ def restart(
     if platform == "darwin":
         _run(
             runner,
-            ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{SERVICE_LABEL}"],
+            ["launchctl", "kickstart", "-k", f"gui/{_posix_uid()}/{SERVICE_LABEL}"],
         )
     elif platform.startswith("linux"):
         _run(runner, ["systemctl", "--user", "restart", SYSTEMD_UNIT])
@@ -209,7 +209,7 @@ def status(
     home = home or Path.home()
     if platform == "darwin":
         path = home / "Library" / "LaunchAgents" / f"{SERVICE_LABEL}.plist"
-        command = ["launchctl", "print", f"gui/{os.getuid()}/{SERVICE_LABEL}"]
+        command = ["launchctl", "print", f"gui/{_posix_uid()}/{SERVICE_LABEL}"]
     elif platform.startswith("linux"):
         path = home / ".config" / "systemd" / "user" / SYSTEMD_UNIT
         command = ["systemctl", "--user", "is-active", SYSTEMD_UNIT]
@@ -245,6 +245,11 @@ def status(
         # between crashes, so only its reported state says whether it is running.
         running = running and re.search(r"^\s*state = running\s*$", result.stdout or "", re.M)
     return ServiceStatus(path.exists(), bool(running), detail)
+
+
+def _posix_uid() -> int:
+    getuid: Callable[[], int] | None = getattr(os, "getuid", None)
+    return getuid() if getuid is not None else 0
 
 
 def _await_launchd_unload(runner: Runner, domain: str, attempts: int = 40) -> None:

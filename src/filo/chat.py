@@ -31,7 +31,6 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.messages import (
-    RetryPromptPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -315,7 +314,7 @@ async def _stream_model_events(
                 )
             )
         elif isinstance(event, FunctionToolResultEvent):
-            outcome = event.part.outcome if isinstance(event.part, ToolReturnPart) else "retry"
+            outcome = event.part.outcome if isinstance(event.part, ToolReturnPart) else "retried"
             content = (
                 {"loaded": _loaded_skill_id(event.part.content)}
                 if event.part.tool_name == "load_skill"
@@ -1428,9 +1427,12 @@ def _format_tool_trace(messages: list[ModelRequest | ModelResponse]) -> str | No
                     f"TOOL OUTPUT · {part.tool_name} · {part.outcome}\n"
                     f"{_format_tool_value(part.content)}"
                 )
-            elif isinstance(part, RetryPromptPart) and part.tool_name:
+            elif getattr(part, "part_kind", None) == "retry-prompt" and (
+                tool_name := getattr(part, "tool_name", None)
+            ):
                 blocks.append(
-                    f"TOOL OUTPUT · {part.tool_name} · retry\n{_format_tool_value(part.content)}"
+                    f"TOOL OUTPUT · {tool_name} · retried\n"
+                    f"{_format_tool_value(getattr(part, 'content', ''))}"
                 )
     return "\n\n".join(blocks) or None
 

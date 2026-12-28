@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai.exceptions import AgentRunError
+from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_evals import Dataset
 from pydantic_evals.evaluators import EqualsExpected
@@ -26,7 +27,7 @@ def test_deterministic_process_contracts(tmp_path: Path) -> None:
 
             async def stream(messages: list[Any], _info: Any):
                 returned = any(
-                    getattr(part, "part_kind", "") == "tool-return"
+                    isinstance(part, ToolReturnPart) and part.outcome == "success"
                     for message in messages
                     for part in message.parts
                 )

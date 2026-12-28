@@ -87,7 +87,9 @@ def _tool(name: str, arguments: dict[str, Any]) -> dict[int, DeltaToolCall]:
 
 def _has_return(messages: list[Any], tool: str) -> bool:
     return any(
-        getattr(part, "part_kind", "") == "tool-return" and getattr(part, "tool_name", "") == tool
+        getattr(part, "part_kind", "") == "tool-return"
+        and getattr(part, "outcome", None) == "success"
+        and getattr(part, "tool_name", "") == tool
         for message in messages
         for part in message.parts
     )

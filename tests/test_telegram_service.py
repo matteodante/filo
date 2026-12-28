@@ -1,5 +1,6 @@
 import plistlib
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -54,7 +55,8 @@ def test_macos_service_install_status_and_uninstall(tmp_path: Path) -> None:
     assert payload["ProgramArguments"] == command
     assert payload["RunAtLoad"] is True
     assert payload["KeepAlive"] is True
-    assert path.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o600
     assert status(platform="darwin", home=home, runner=runner).running is True
     assert uninstall(platform="darwin", home=home, runner=runner) is True
     assert not path.exists()

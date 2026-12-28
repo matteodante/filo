@@ -18,6 +18,8 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage
 
+from filo.process_lock import exclusive_lock
+
 DEFAULT_LEDGER = Path.home() / ".filo-evals" / "ledger.json"
 DEFAULT_BUDGET_USD = 45.0
 DEFAULT_RESERVE_USD = 3.0
@@ -116,16 +118,10 @@ class Ledger:
     @contextmanager
     def _locked(self) -> Iterator[None]:
         """Re-read the ledger under an exclusive lock, so concurrent runs never drop entries."""
-        import fcntl  # evaluation runs on macOS and Linux only
-
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                self._data = self._read()
-                yield
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+        with exclusive_lock(self.path.with_suffix(".lock")):
+            self._data = self._read()
+            yield
 
     def _write(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

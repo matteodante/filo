@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from pydantic_ai import ModelRequest, ModelResponse, models
-from pydantic_ai.messages import ThinkingPart
+from pydantic_ai.messages import ThinkingPart, ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 
@@ -35,11 +35,21 @@ def _pack() -> ProtocolPack:
 
 def _has_return(messages: list[Any], tool: str | None = None) -> bool:
     return any(
-        getattr(part, "part_kind", "") == "tool-return"
-        and (tool is None or getattr(part, "tool_name", "") == tool)
+        isinstance(part, ToolReturnPart)
+        and part.outcome == "success"
+        and (tool is None or part.tool_name == tool)
         for message in messages
         for part in message.parts
     )
+
+
+def _tool_retries(messages: list[Any]) -> list[ToolReturnPart]:
+    return [
+        part
+        for message in messages
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.outcome == "retried"
+    ]
 
 
 def _tool(name: str, arguments: dict[str, Any], call_id: str = "call") -> dict[int, DeltaToolCall]:
@@ -238,13 +248,9 @@ def test_second_skill_load_in_same_turn_is_rejected(tmp_path) -> None:
 
     async def stream(messages: list[Any], _info: Any):
         nonlocal attempts
-        retries = sum(
-            getattr(part, "part_kind", "") == "retry-prompt"
-            for message in messages
-            for part in message.parts
-        )
+        retries = len(_tool_retries(messages))
         returns = sum(
-            getattr(part, "part_kind", "") == "tool-return"
+            isinstance(part, ToolReturnPart) and part.outcome == "success"
             for message in messages
             for part in message.parts
         )
@@ -382,11 +388,7 @@ def test_correct_claim_tool_cannot_recast_agent_hypothesis_as_user_report(tmp_pa
 
     async def stream(messages: list[Any], _info: Any):
         nonlocal retries
-        retries = sum(
-            getattr(part, "part_kind", "") == "retry-prompt"
-            for message in messages
-            for part in message.parts
-        )
+        retries = len(_tool_retries(messages))
         yield (
             "Thanks for correcting that explanation."
             if retries
@@ -575,8 +577,9 @@ def test_intervention_tool_creates_then_updates_single_record(tmp_path) -> None:
 
     async def review(messages: list[Any], _info: Any):
         current_return = any(
-            getattr(part, "part_kind", "") == "tool-return"
-            and getattr(part, "tool_call_id", "") == "review"
+            isinstance(part, ToolReturnPart)
+            and part.outcome == "success"
+            and part.tool_call_id == "review"
             for message in messages
             for part in message.parts
         )
@@ -657,8 +660,9 @@ def test_intervention_under_a_skill_no_longer_in_the_pack_can_still_be_stopped(t
 def test_retrieve_case_context_can_refine_query_in_same_turn(tmp_path) -> None:
     async def stream(messages: list[Any], _info: Any):
         returns = sum(
-            getattr(part, "part_kind", "") == "tool-return"
-            and getattr(part, "tool_name", "") == "retrieve_case_context"
+            isinstance(part, ToolReturnPart)
+            and part.outcome == "success"
+            and part.tool_name == "retrieve_case_context"
             for message in messages
             for part in message.parts
         )
@@ -878,12 +882,7 @@ def test_a_duplicate_new_intervention_is_retried_as_an_update(tmp_path) -> None:
     calls: list[str] = []
 
     async def stream(messages: list[Any], _info: Any):
-        retries = [
-            part
-            for message in messages
-            for part in message.parts
-            if getattr(part, "part_kind", "") == "retry-prompt"
-        ]
+        retries = _tool_retries(messages)
         if _has_return(messages):
             yield "Noted."
         elif retries:
@@ -969,10 +968,7 @@ def test_linking_a_claim_the_same_turn_retires_is_retried(tmp_path) -> None:
     retries: list[str] = []
 
     async def stream(messages: list[Any], _info: Any):
-        parts = [part for message in messages for part in message.parts]
-        retries[:] = [
-            str(p.content) for p in parts if getattr(p, "part_kind", "") == "retry-prompt"
-        ]
+        retries[:] = [str(part.content) for part in _tool_retries(messages)]
         if _has_return(messages, "record_hypothesis") or retries:
             yield "Thanks for correcting me."
         elif _has_return(messages, "correct_claim"):

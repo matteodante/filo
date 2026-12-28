@@ -133,10 +133,23 @@ class FiloApp(App[None]):
         yield Footer()
 
     async def on_mount(self) -> None:
+        conversation = self.query_one("#conversation", VerticalScroll)
+        conversation.anchor()
         active = self.store.active_session()
         if active is not None:
-            for role, content in self.store.session_messages(active.id, turn_limit=50):
-                await self._mount_message(role, content)
+            widgets = [
+                Markdown(
+                    f"**Filo**\n\n{content}",
+                    classes="message assistant",
+                    open_links=True,
+                )
+                if role == "assistant"
+                else Static(f"You\n\n{content}", classes="message user", markup=False)
+                for role, content in self.store.session_messages(active.id, turn_limit=50)
+            ]
+            if widgets:
+                await conversation.mount_all(widgets)
+                self._scroll_end()
         self.query_one("#input", Input).focus()
 
     @on(Input.Submitted)

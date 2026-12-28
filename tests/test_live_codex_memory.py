@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from pydantic_ai import models
-from pydantic_ai.messages import RetryPromptPart, ToolReturnPart
+from pydantic_ai.messages import ToolReturnPart
 from pydantic_evals import Dataset
 from pydantic_evals.evaluators import Evaluator, EvaluatorContext
 
@@ -145,7 +145,7 @@ def test_configured_codex_longitudinal_memory(tmp_path: Path) -> None:
                 (part.tool_name, part.tool_call_id)
                 for message in history
                 for part in message.parts
-                if isinstance(part, (ToolReturnPart, RetryPromptPart)) and part.tool_name
+                if isinstance(part, ToolReturnPart) and part.tool_name
             ]
             transcript = restarted.session_transcript(closed.id)
             exported = restarted.export()

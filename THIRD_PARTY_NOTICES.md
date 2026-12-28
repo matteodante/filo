@@ -7,7 +7,7 @@ material Matteo Dante owns or is authorized to sublicense; it does not override 
 
 ## uv
 
-When `uv` is absent, the bootstrap installers download the official uv 0.11.31 platform archive
+When `uv` is absent, the bootstrap installers download the official uv 0.14.0 platform archive
 directly from its immutable GitHub release. Filo does not include or host the uv executable.
 The archive and release checksum manifest are verified before installation.
 
@@ -16,7 +16,8 @@ installs the complete verified license next to the downloaded executable as `uv-
 
 > MIT License
 >
-> Copyright (c) 2025 Astral Software Inc.
+> Copyright (c) 2025-2026 Astral Software Inc.
+> Copyright (c) 2026 OpenAI
 >
 > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
 > associated documentation files (the "Software"), to deal in the Software without restriction,
@@ -33,7 +34,7 @@ installs the complete verified license next to the downloaded executable as `uv-
 > DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
 > OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-Upstream: <https://github.com/astral-sh/uv/tree/0.11.31>
+Upstream: <https://github.com/astral-sh/uv/tree/0.14.0>
 
 ## WHO-5 Well-Being Index
 

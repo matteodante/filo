@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
 import questionary
 from huggingface_hub import HfApi, scan_cache_dir, snapshot_download
@@ -48,7 +49,6 @@ from filo.auth import (
     load_credential,
     login_codex,
     logout_codex,
-    openai_model_profile_for,
 )
 from filo.chat import (
     MAX_CONTEXT_WINDOW_TOKENS,
@@ -761,7 +761,6 @@ def _conversation_model(store: MemoryStore, model: str, *, check_login: bool = T
         model_name = model.removeprefix("openai:")
         return OpenAIResponsesModel(
             model_name,
-            profile=openai_model_profile_for(model_name),
             settings=OpenAIResponsesModelSettings(openai_store=False),
         )
     if model.startswith("anthropic:"):

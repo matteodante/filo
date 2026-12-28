@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 from pydantic_ai import ModelRequest, models
-from pydantic_ai.messages import RetryPromptPart
+from pydantic_ai.messages import RetryFeedbackPart, ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from filo.chat import ChatSession
@@ -32,7 +32,8 @@ def _retries(messages: list[Any]) -> list[str]:
         str(part.content)
         for message in messages
         for part in message.parts
-        if isinstance(part, RetryPromptPart)
+        if (isinstance(part, ToolReturnPart) and part.outcome == "retried")
+        or isinstance(part, RetryFeedbackPart)
     ]
 
 
@@ -127,7 +128,9 @@ def test_inline_report_rejection_says_exactly_what_to_change(tmp_path) -> None:
         retries = _retries(messages)
         seen.extend(retries)
         if retries and any(
-            getattr(part, "part_kind", "") == "tool-return" for m in messages for part in m.parts
+            isinstance(part, ToolReturnPart) and part.outcome == "success"
+            for m in messages
+            for part in m.parts
         ):
             yield "Noted."
         elif retries:

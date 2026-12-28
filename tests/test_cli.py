@@ -8,7 +8,6 @@ from typing import Any
 from urllib.error import URLError
 
 import pytest
-import questionary
 from pydantic_ai import ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.embeddings import TestEmbeddingModel
 from pydantic_ai.messages import TextPart, ToolCallPart, ToolReturnPart
@@ -180,16 +179,27 @@ def test_setup_defaults_to_english_and_preserves_an_explicit_language(
     expected_locale = saved_locale or "en-US"
     answers = iter([DEFAULT_CODEX_MODEL, expected_locale, "128000", False, False])
     monkeypatch.setattr("filo.cli._ask", lambda _: next(answers))
-    original_select = questionary.select
-    language_choices = []
+    monkeypatch.setattr("filo.cli._local_model_names", list)
+    language_choices: list[str] = []
 
-    def select(message: str, **kwargs: Any) -> questionary.Question:
+    def select(message: str, **kwargs: Any) -> object:
+        choices = kwargs["choices"]
+        default = kwargs.get("default")
+        if default is not None:
+            assert any(
+                choice is default or getattr(choice, "value", choice) == default
+                for choice in choices
+            )
         if message == "Conversation language":
-            language_choices.extend(choice.value for choice in kwargs["choices"])
-            assert kwargs["default"] == expected_locale
-        return original_select(message, **kwargs)
+            language_choices.extend(choice.value for choice in choices)
+            assert default == expected_locale
+        return SimpleNamespace(message=message, kwargs=kwargs)
 
     monkeypatch.setattr("filo.cli.questionary.select", select)
+    monkeypatch.setattr(
+        "filo.cli.questionary.text",
+        lambda message, **kwargs: SimpleNamespace(message=message, kwargs=kwargs),
+    )
 
     assert _setup(store, SimpleNamespace()) == 0
     assert language_choices == ["en-US", "it-IT"]
@@ -251,11 +261,11 @@ def test_anthropic_requests_stay_within_the_output_reserve(
 
 
 def test_google_model_builds_offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # PydanticAI moved to httpx2 while google-genai still builds its own httpx client.
+    # google-genai 3.x moved to httpx2; confirm the Google provider still builds offline.
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
-    model = infer_model(_conversation_model(MemoryStore(tmp_path), "google:gemini-2.5-flash"))
+    model = infer_model(_conversation_model(MemoryStore(tmp_path), "google:gemini-helium"))
 
     assert isinstance(model, GoogleModel)
 
@@ -263,6 +273,7 @@ def test_google_model_builds_offline(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_hugging_face_telemetry_is_disabled() -> None:
     assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
     assert os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+    assert os.environ["PYDANTIC_AI_NO_BANNER"] == "1"
 
 
 def test_embedding_model_commands_manage_only_the_model_cache(
