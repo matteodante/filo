@@ -146,7 +146,9 @@ def generate_persona_turns(
             turns.append(text)
             previous.append({"session": session_index, "day": session.day, "text": text})
             if on_turn:
-                on_turn(session_index, int(plan["turn"]), text)  # type: ignore[call-overload]
+                turn_index = plan["turn"]
+                assert isinstance(turn_index, int)
+                on_turn(session_index, turn_index, text)
         sessions.append(GeneratedSession(day=session.day, turns=turns))
     return GeneratedPersonaTurns(
         persona_id=persona.id, generator_model=model_name, sessions=sessions

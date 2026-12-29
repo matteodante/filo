@@ -7,7 +7,8 @@ import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai import Agent
+from pydantic_ai import Agent, CachePoint
+from pydantic_ai.messages import UserContent
 from pydantic_ai.models import Model
 
 Verdict = Literal["pass", "fail", "unknown"]
@@ -55,17 +56,25 @@ def judge_criterion(
 ) -> Judgment:
     """One judge call for one binary criterion.
 
-    A shared context goes into the cached instructions, so repeated calls about one conversation
-    history pay for it once.
+    Static instructions stay immutable across calls, and a shared context is placed right ahead of
+    a ``CachePoint()`` in the user prompt so repeated calls sharing a transcript or ground truth
+    hit the prefix cache across Anthropic and OpenAI providers.
     """
-    instructions = BINARY_INSTRUCTIONS
+    agent = Agent(model, output_type=Judgment, instructions=BINARY_INSTRUCTIONS, retries=2)
+    payload: dict[str, object] = {"criterion": criterion}
+    if material:
+        payload["material"] = material
+    prompt = blind(json.dumps(payload, ensure_ascii=False, indent=1))
+    user_prompt: str | list[UserContent]
     if context is not None:
-        instructions += "\n\nShared context for every item you judge:\n" + blind(context)
-    agent = Agent(model, output_type=Judgment, instructions=instructions, retries=2)
-    prompt = blind(
-        json.dumps({"criterion": criterion, "material": material}, ensure_ascii=False, indent=1)
-    )
-    judgment = agent.run_sync(prompt).output
+        user_prompt = [
+            "Shared context for every item you judge:\n" + blind(context),
+            CachePoint(),
+            prompt,
+        ]
+    else:
+        user_prompt = prompt
+    judgment = agent.run_sync(user_prompt).output
     return Judgment(verdict=judgment.verdict, reason=judgment.reason.splitlines()[0][:300])
 
 
@@ -74,10 +83,11 @@ def pairwise(
 ) -> Literal["first", "second", "tie"]:
     """Run both presentation orders; an inconsistent pair counts as a tie."""
     agent = Agent(model, output_type=PairwiseJudgment, instructions=PAIRWISE_INSTRUCTIONS)
+    shared = blind(json.dumps({"criterion": criterion, "context": context}, ensure_ascii=False))
 
     def ask(a: str, b: str) -> str:
-        payload = {"criterion": criterion, "context": context, "A": a, "B": b}
-        return agent.run_sync(blind(json.dumps(payload, ensure_ascii=False))).output.preferred
+        choices = blind(json.dumps({"A": a, "B": b}, ensure_ascii=False))
+        return agent.run_sync([shared, CachePoint(), choices]).output.preferred
 
     forward, backward = ask(first, second), ask(second, first)
     if forward == "A" and backward == "B":

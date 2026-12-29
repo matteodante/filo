@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,17 +36,38 @@ class Price:
     output: float
 
 
-# Anthropic list prices verified 2026-10-16.
+# Verified list prices (USD per million tokens), updated 2026-12-29.
 PRICES: dict[str, Price] = {
+    # Anthropic (Dec 2026 + Oct 2026 baseline models)
     "claude-haiku-5-5": Price(0.10, 0.125, 0.01, 0.50),
+    "claude-sonnet-5-6": Price(2.0, 2.50, 0.10, 10.0),
+    "claude-opus-5-6": Price(4.0, 5.0, 0.20, 20.0),
+    "claude-fable-5-2": Price(8.0, 10.0, 0.20, 40.0),
     "claude-sonnet-5-5": Price(2.0, 2.50, 0.20, 10.0),
     "claude-opus-5-5": Price(4.0, 5.0, 0.20, 20.0),
     "claude-opus-4-8": Price(5.0, 6.25, 0.50, 25.0),
     "claude-sonnet-4-6": Price(3.0, 3.75, 0.30, 15.0),
     "claude-haiku-4-5": Price(1.0, 1.25, 0.10, 5.0),
+    # OpenAI / Codex
+    "gpt-6.2-sol": Price(2.0, 2.50, 0.10, 10.0),
+    "gpt-6.3-astra": Price(8.0, 10.0, 0.40, 40.0),
+    # Google Gemini
+    "gemini-4-neon": Price(3.0, 3.0, 0.15, 15.0),
+    "gemini-4-carbon": Price(4.0, 4.0, 0.20, 20.0),
+    "gemini-4-hydrogen": Price(1.50, 1.50, 0.075, 7.50),
+    "gemini-helium": Price(1.50, 1.50, 0.075, 7.50),
 }
 LONG_PROMPT_PRICES: dict[str, tuple[int, Price]] = {
     "claude-haiku-5-5": (100_000, Price(0.50, 0.625, 0.05, 2.50)),
+    "gpt-6.2-sol": (272_000, Price(4.0, 5.0, 0.20, 15.0)),
+    "gpt-6.3-astra": (272_000, Price(16.0, 20.0, 0.80, 60.0)),
+}
+ZERO_PRICE = Price(0.0, 0.0, 0.0, 0.0)
+_GENAI_PROVIDER_ALIASES = {
+    "anthropic": "anthropic",
+    "openai": "openai",
+    "codex": "openai",
+    "google": "google",
 }
 
 
@@ -57,13 +78,68 @@ class BudgetExceeded(RuntimeError):
     fatal = True
 
 
+def _split_price_key(model: str) -> tuple[str | None, str]:
+    if ":" not in model:
+        return None, model
+    prefix, _, name = model.partition(":")
+    return prefix, name
+
+
+def _resolve_mtok(rate: Any, prompt_tokens: int, fallback: float) -> float:
+    if rate is None:
+        return fallback
+    if hasattr(rate, "base") and hasattr(rate, "tiers"):
+        value = float(rate.base)
+        for tier in rate.tiers:
+            if prompt_tokens > tier.start:
+                value = float(tier.price)
+        return value
+    return float(rate)
+
+
+def _genai_price(
+    model_ref: str, prompt_tokens: int, provider_id: str | None = None
+) -> Price | None:
+    """Fall back to `genai-prices` when a model is not in the pinned `PRICES` table."""
+    try:
+        from genai_prices import Usage, calc_price
+    except ImportError:
+        return None
+    try:
+        calc = calc_price(
+            Usage(input_tokens=max(prompt_tokens, 1), output_tokens=1),
+            model_ref,
+            provider_id=provider_id,
+        )
+    except LookupError:
+        return None
+    model_price = calc.model_price
+    input_rate = _resolve_mtok(model_price.input_mtok, prompt_tokens, 0.0)
+    output_rate = _resolve_mtok(model_price.output_mtok, prompt_tokens, 0.0)
+    cache_write = _resolve_mtok(model_price.cache_write_mtok, prompt_tokens, input_rate)
+    cache_read = _resolve_mtok(model_price.cache_read_mtok, prompt_tokens, input_rate)
+    return Price(input_rate, cache_write, cache_read, output_rate)
+
+
 def price_for(model: str, prompt_tokens: int) -> Price:
-    if model not in PRICES:
-        raise BudgetExceeded(f"No verified price for {model}; refusing to call an unpriced model.")
-    threshold, long_price = LONG_PROMPT_PRICES.get(model, (None, None))
-    if threshold is not None and long_price is not None and prompt_tokens > threshold:
-        return long_price
-    return PRICES[model]
+    prefix, name = _split_price_key(model)
+    if prefix == "local":
+        if not name.strip():
+            raise BudgetExceeded(
+                f"No verified price for {model}; refusing to call an unpriced model."
+            )
+        return ZERO_PRICE
+    if name in PRICES:
+        threshold, long_price = LONG_PROMPT_PRICES.get(name, (None, None))
+        if threshold is not None and long_price is not None and prompt_tokens > threshold:
+            return long_price
+        return PRICES[name]
+    provider_id = _GENAI_PROVIDER_ALIASES.get(prefix) if prefix is not None else None
+    if prefix is None or provider_id is not None:
+        fallback = _genai_price(name, prompt_tokens, provider_id=provider_id)
+        if fallback is not None:
+            return fallback
+    raise BudgetExceeded(f"No verified price for {model}; refusing to call an unpriced model.")
 
 
 def usage_cost(model: str, usage: RequestUsage) -> float:
@@ -116,7 +192,7 @@ class Ledger:
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self) -> Generator[None]:
         """Re-read the ledger under an exclusive lock, so concurrent runs never drop entries."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with exclusive_lock(self.path.with_suffix(".lock")):
@@ -259,7 +335,7 @@ class MeteredModel(WrapperModel):
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
         run_context: Any = None,
-    ) -> AsyncIterator[StreamedResponse]:
+    ) -> AsyncGenerator[StreamedResponse]:
         self._guard()
         async with super().request_stream(
             messages, model_settings, model_request_parameters, run_context

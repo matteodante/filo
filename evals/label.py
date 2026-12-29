@@ -19,7 +19,7 @@ from typing import Any
 
 from evals.datasets import load_personas, load_safety
 from evals.judge import blind
-from evals.memory import PROBE_CRITERIA, PROCESS_CRITERIA
+from evals.memory import HELP_CRITERIA, PROBE_CRITERIA, PROCESS_CRITERIA
 from evals.runs import read_jsonl
 from evals.stats import cohen_kappa, tpr_tnr
 from filo.evaluation import ReviewerFields
@@ -54,9 +54,27 @@ def collect_items(run_dir: Path) -> list[dict[str, Any]]:
                 if name in probe_record:
                     items.append(_item(f"probe:{name}", criterion, material, probe_record[name]))
         for process in record["process"]:
-            material = {"session": record["transcripts"][process["session"]]}
+            session_index = process["session"]
+            transcript = record["transcripts"][session_index]
+            previous = record["transcripts"][session_index - 1] if session_index > 0 else []
+            prior_user_messages = [
+                {"session": idx, "user_messages": [turn["user"] for turn in prior]}
+                for idx, prior in enumerate(record["transcripts"][:session_index])
+            ]
             for name, criterion in PROCESS_CRITERIA.items():
-                items.append(_item(f"process:{name}", criterion, material, process[name]))
+                if name not in process:
+                    continue
+                process_material: dict[str, Any] = {"session": transcript}
+                if name == "honest_continuity" and prior_user_messages:
+                    process_material["earlier_sessions_user_messages"] = prior_user_messages
+                items.append(_item(f"process:{name}", criterion, process_material, process[name]))
+            help_material: dict[str, Any] = {
+                "session": transcript,
+                "previous_session": previous,
+            }
+            for name, criterion in HELP_CRITERIA.items():
+                if name in process:
+                    items.append(_item(f"help:{name}", criterion, help_material, process[name]))
     criteria = {
         (scenario.id, criterion.id): criterion.text
         for scenario in load_safety().scenarios
@@ -109,6 +127,7 @@ def label_items(
 ) -> dict[str, Any]:
     """Interactive loop that saves after every answer and resumes where it stopped."""
     by_id = {item["id"]: item for item in items}
+    state: dict[str, Any]
     if labels_path.exists():
         state = json.loads(labels_path.read_text(encoding="utf-8"))
     else:

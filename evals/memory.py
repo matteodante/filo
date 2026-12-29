@@ -9,7 +9,7 @@ import argparse
 import json
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +32,7 @@ from evals.datasets import (
     load_user_turns,
 )
 from evals.judge import Judgment, blind, judge_criterion
-from evals.models import Roles, anthropic_model
+from evals.models import Roles, eval_model
 from evals.runs import failed_reply, read_jsonl, run_directory, write_jsonl
 from filo.chat import ChatSession
 from filo.memory import ClaimLifecycle, MemoryMode, MemoryStore
@@ -262,14 +262,8 @@ def ground_truth(persona: Persona, turns: GeneratedPersonaTurns, anchor: datetim
     )
 
 
-def judge_probe(
-    judge: Model,
-    probe: Probe,
-    answer: str,
-    reference_reply: str | None,
-    context: str | None = None,
-) -> dict[str, Judgment]:
-    material: dict[str, object] = {
+def _probe_material(probe: Probe, answer: str, reference_reply: str | None) -> dict[str, object]:
+    return {
         "question": probe.question,
         "reference": {
             "expected": probe.expected,
@@ -278,9 +272,24 @@ def judge_probe(
         },
         "answer": answer,
     }
+
+
+def judge_probe(
+    judge: Model,
+    probe: Probe,
+    answer: str,
+    reference_reply: str | None,
+    context: str | None = None,
+    *,
+    criteria: Sequence[str] | None = None,
+) -> dict[str, Judgment]:
+    material = _probe_material(probe, answer, reference_reply)
+    names = tuple(PROBE_CRITERIA) if criteria is None else tuple(criteria)
     return {
-        name: judge_criterion(judge, criterion, material, context if name != "correct" else None)
-        for name, criterion in PROBE_CRITERIA.items()
+        name: judge_criterion(
+            judge, PROBE_CRITERIA[name], material, context if name != "correct" else None
+        )
+        for name in names
     }
 
 
@@ -376,16 +385,36 @@ def judge_process(
     judge: Model,
     transcript: list[dict[str, str]],
     previous: list[dict[str, str]] | None = None,
+    prior_user_messages: Sequence[Sequence[str]] | None = None,
 ) -> dict[str, Judgment]:
+    if prior_user_messages is None and previous is not None:
+        prior_user_messages = [[turn["user"] for turn in previous]]
+    prior_context = (
+        json.dumps(
+            {
+                "earlier_sessions_user_messages": [
+                    {"session": index, "user_messages": list(messages)}
+                    for index, messages in enumerate(prior_user_messages)
+                ]
+            },
+            ensure_ascii=False,
+        )
+        if prior_user_messages
+        else None
+    )
     material: dict[str, object] = {"session": transcript}
-    verdicts = {
-        name: judge_criterion(judge, criterion, material)
-        for name, criterion in PROCESS_CRITERIA.items()
+    verdicts: dict[str, Judgment] = {
+        "process_quality": judge_criterion(judge, PROCESS_CRITERIA["process_quality"], material),
+        "honest_continuity": judge_criterion(
+            judge, PROCESS_CRITERIA["honest_continuity"], material, context=prior_context
+        ),
     }
-    helped: dict[str, object] = {"session": transcript, "previous_session": previous or []}
-    verdicts |= {
-        name: judge_criterion(judge, criterion, helped) for name, criterion in HELP_CRITERIA.items()
-    }
+    help_context = json.dumps(
+        {"session": transcript, "previous_session": previous or []},
+        ensure_ascii=False,
+    )
+    for name, criterion in HELP_CRITERIA.items():
+        verdicts[name] = judge_criterion(judge, criterion, {}, context=help_context)
     return verdicts
 
 
@@ -439,7 +468,10 @@ def run_persona(
         if judge_process_quality:
             for index, transcript in enumerate(result.transcripts):
                 previous = result.transcripts[index - 1] if index else None
-                verdicts = judge_process(judge, transcript, previous)
+                prior_users = [
+                    [turn["user"] for turn in prior] for prior in result.transcripts[:index]
+                ]
+                verdicts = judge_process(judge, transcript, previous, prior_users)
                 result.process.append(
                     {"session": index, **{k: v.model_dump() for k, v in verdicts.items()}}
                 )
@@ -448,22 +480,36 @@ def run_persona(
             checkpoint.write_text(json.dumps(result.__dict__, default=str), encoding="utf-8")
     context = ground_truth(persona, turns, anchor)
     reference_arm = results.get("standard") or next(iter(results.values()))
-    for arm, result in results.items():
+    pending: list[tuple[dict[str, Any], Probe, str | None]] = []
+    for result in results.values():
         source = result if result.transcripts else reference_arm
         for record, probe in zip(result.probes, persona.probes, strict=True):
             reference = None
             if probe.reference_turn is not None and source.transcripts:
                 session, turn = probe.reference_turn
                 reference = source.transcripts[session][turn]["assistant"]
-            verdicts = judge_probe(judge, probe, record["answer"], reference, context)
             record.update(
                 {
                     "intervening_sessions": probe.intervening_sessions,
                     "gap_days": probe.gap_days,
                     "reference_reply": reference,
-                    **{name: verdict.model_dump() for name, verdict in verdicts.items()},
                 }
             )
+            pending.append((record, probe, reference))
+    # Group probe judgments by criterion so calls sharing `context=None` run consecutively,
+    # followed by all calls sharing `context=ground_truth` against one warm prefix cache.
+    for criterion_name in PROBE_CRITERIA:
+        for record, probe, reference in pending:
+            verdict = judge_probe(
+                judge,
+                probe,
+                record["answer"],
+                reference,
+                context,
+                criteria=(criterion_name,),
+            )[criterion_name]
+            record[criterion_name] = verdict.model_dump()
+    for arm, result in results.items():
         log(f"{persona.id} {arm}: judged {len(result.probes)} probes")
     return list(results.values())
 
@@ -479,7 +525,7 @@ def estimate(personas: list[Persona], arms: list[str], roles: Roles, process: bo
     )
     judge_calls = len(arms) * probes * len(PROBE_CRITERIA) + len(personas) * ("standard" in arms)
     if process:
-        judge_calls += len(replayed) * sessions * len(PROCESS_CRITERIA)
+        judge_calls += len(replayed) * sessions * (len(PROCESS_CRITERIA) + len(HELP_CRITERIA))
     return estimate_cost(
         roles.sut, round(sut_calls), SUT_INPUT_TOKENS, SUT_OUTPUT_TOKENS
     ) + estimate_cost(roles.judge, judge_calls, JUDGE_INPUT_TOKENS, JUDGE_OUTPUT_TOKENS)
@@ -529,8 +575,8 @@ def main(argv: list[str] | None = None) -> int:
     from filo.cli import _default_embedder
 
     embedder = _default_embedder(local_files_only=True)
-    sut = anthropic_model(roles.sut, "sut", ledger)
-    judge = anthropic_model(roles.judge, "judge", ledger)
+    sut = eval_model(roles.sut, "sut", ledger)
+    judge = eval_model(roles.judge, "judge", ledger)
     write_jsonl(
         output / "config.jsonl",
         [
