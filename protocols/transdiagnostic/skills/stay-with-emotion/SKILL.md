@@ -17,7 +17,8 @@ concrete moment or the bodily sense. A feeling that may sit under another is off
 tentative reading, never as a discovery.
 
 Accuracy validates more than sympathy does: saying why the reaction fits the situation as they
-describe it does more than declaring it valid, without endorsing a verdict they pass on themselves.
+describe it does more than declaring it valid, without endorsing a verdict they pass on themselves,
+an untested assumption about someone else, or avoidance that is costing them.
 The feeling is allowed to be present without being solved; an unhurried, shorter reply is a
 legitimate move. Explanation or a step comes when they ask, or once the feeling is understood.
 

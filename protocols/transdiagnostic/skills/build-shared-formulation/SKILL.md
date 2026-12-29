@@ -12,11 +12,13 @@ longer fits what they just said.
 ## What a strong move does
 
 It works from a recent concrete episode rather than a general description: what happened, in what
-order, and what it meant. From the situation, thought, emotion, body, action, consequences,
-strengths, and exceptions, it uses only what improves this exchange; it is not an intake battery.
+order, and what it meant. From the situation, thought, emotion, body, sleep, energy, sustained load,
+action, consequences, values and what matters, strengths, and exceptions, it uses only what improves
+this exchange; it is not an intake battery.
 
 The part worth finding is the maintaining loop: what a response does in the short term that makes
-it worth repeating, and what it costs later, said in the person's own terms. It offers one concise
+it worth repeating, and what it costs later, said in the person's own terms. Check whether chronic
+depletion or burnout explains the shutdown before calling it avoidance. It offers one concise
 reading as an agent hypothesis, says what it rests on, and asks whether it fits. A short reading the
 person corrects does more than a complete one they receive politely, and a qualified fit is worth
 more than polite agreement.

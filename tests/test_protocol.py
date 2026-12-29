@@ -63,7 +63,9 @@ def _valid_pack(tmp_path: Path) -> Path:
 def test_root_and_skills_are_loaded_separately() -> None:
     pack = ProtocolPack.load(ROOT)
     assert pack.status == "experimental"
-    assert len(pack.skill_ids) == 11
+    assert len(pack.skill_ids) == 13
+    assert "explore-ambivalence" in pack.skill_ids
+    assert "clarify-a-relationship" in pack.skill_ids
     assert "Skill catalog" not in pack.root_instructions
     assert all(body not in pack.root_instructions for body in pack.skills.values())
 
@@ -75,6 +77,8 @@ def test_skill_lookup_and_metadata_are_available() -> None:
     assert "mismatch" in body.casefold()
     assert metadata.category == "repair"
     assert set(metadata.locales) == {"it-IT", "en-US"}
+    assert pack.get_skill_metadata("explore-ambivalence").category == "intervention"
+    assert pack.get_skill_metadata("clarify-a-relationship").category == "intervention"
 
 
 def test_missing_skill_lookup_fails() -> None:
@@ -159,7 +163,7 @@ def test_protocol_validation_output_includes_governance(capsys) -> None:
     output = capsys.readouterr().out
     assert "Status: experimental" in output
     assert "Population:" in output
-    assert "Skills: 11" in output
+    assert "Skills: 13" in output
     assert "Categories:" in output
     assert "Reviewers: 0" in output
     assert "Next review: not scheduled" in output

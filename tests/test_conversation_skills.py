@@ -36,8 +36,15 @@ def test_written_conversation_skill_contracts() -> None:
 
 def test_every_catalog_entry_says_when_the_skill_adds_value() -> None:
     pack = ProtocolPack.load(PACK_ROOT)
-    assert len(pack.skill_ids) <= 11
+    assert len(pack.skill_ids) <= 13
     for skill_id in pack.skill_ids:
-        assert pack.get_skill_metadata(skill_id).description.startswith("Use when ")
-        assert "## What a strong move does" in pack.get_skill(skill_id)
-        assert "## Following up" in pack.get_skill(skill_id)
+        description = pack.get_skill_metadata(skill_id).description
+        body = pack.get_skill(skill_id)
+        assert description.startswith("Use when ")
+        assert f"description: {description}" in body
+        assert "## What a strong move does" in body
+        assert "## Following up" in body
+    assert "navigate" not in pack.get_skill("clarify-a-relationship").casefold()
+    assert (
+        "navigate" not in pack.get_skill_metadata("clarify-a-relationship").description.casefold()
+    )
