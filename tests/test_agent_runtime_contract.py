@@ -382,3 +382,40 @@ def test_estimate_cost_usd_computes_known_models_and_never_raises_on_unknown() -
     assert known is not None and known > 0
     assert _estimate_cost_usd(usage, "local:unknown-gguf") is None
     assert _estimate_cost_usd(usage, "test") is None
+    assert _estimate_cost_usd(usage, "ollama:deepseek-r1") is None
+    assert _estimate_cost_usd(usage, "codex:gpt-6.2-sol") is None
+    assert _estimate_cost_usd(usage, "openai-codex:gpt-6.2-sol") is None
+    assert _estimate_cost_usd(usage, "local:gpt-4o") is None
+
+    from pydantic_ai.models.ollama import OllamaModel
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.ollama import OllamaProvider
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    ollama = OllamaModel(
+        "deepseek-r1", provider=OllamaProvider(base_url="http://localhost:11434/v1")
+    )
+    assert _estimate_cost_usd(usage, ollama) is None
+
+    local_loopback = OpenAIChatModel(
+        "gpt-4o", provider=OpenAIProvider(base_url="http://127.0.0.1:8080/v1", api_key="local")
+    )
+    assert _estimate_cost_usd(usage, local_loopback) is None
+
+    local_lan = OpenAIChatModel(
+        "gpt-4o", provider=OpenAIProvider(base_url="http://rig.local:8080/v1", api_key="local")
+    )
+    assert _estimate_cost_usd(usage, local_lan) is None
+
+    cloud_openai = OpenAIChatModel("gpt-4o", provider=OpenAIProvider(api_key="sk-test"))
+    cloud_cost = _estimate_cost_usd(usage, cloud_openai)
+    assert cloud_cost is not None and cloud_cost > 0
+    assert _estimate_cost_usd(usage, cloud_openai, configured_model="local:gpt-4o") is None
+    assert _estimate_cost_usd(usage, cloud_openai, configured_model="ollama:qwen3:8b") is None
+    assert _estimate_cost_usd(usage, cloud_openai, configured_model="codex:gpt-6.2-sol") is None
+
+    class StubCodexModel:
+        system = "openai-codex"
+        model_name = "gpt-6.2-sol"
+
+    assert _estimate_cost_usd(usage, StubCodexModel()) is None  # type: ignore[arg-type]

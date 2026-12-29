@@ -1603,16 +1603,36 @@ def test_consolidation_chunk_size_scales_with_small_input_budget(tmp_path: Path)
             chunk_lengths.append(len(last_part.content))
         yield _tool("final_result", {"summary": f"Chunk {len(chunk_lengths)}"})
 
-    chat = ChatSession(
+    chat_16k = ChatSession(
         FunctionModel(stream_function=stream),
         _pack(),
         store,
         "en-US",
         context_window_tokens=16_000,
     )
-    chat.input_token_budget = 6_000
-    assert chat._consolidation_chunk_chars() == int(6_000 * 0.45 * 3.2)
-    closed = chat.end(start + timedelta(hours=1))
+    assert chat_16k._consolidation_chunk_chars() == int((14_400 - 8_000) * 0.45 * 3.2)
+    assert chat_16k._consolidation_chunk_chars() < 20_000
+
+    chat_32k = ChatSession(
+        FunctionModel(stream_function=stream),
+        _pack(),
+        store,
+        "en-US",
+        context_window_tokens=32_000,
+    )
+    assert chat_32k._consolidation_chunk_chars() == 20_000
+
+    chat_floor = ChatSession(
+        FunctionModel(stream_function=stream),
+        _pack(),
+        store,
+        "en-US",
+        context_window_tokens=16_000,
+    )
+    chat_floor.input_token_budget = 6_000
+    assert chat_floor._consolidation_chunk_chars() == 4_000
+
+    closed = chat_16k.end(start + timedelta(hours=1))
     assert closed is not None
     assert len(chunk_lengths) >= 2
 
@@ -1663,3 +1683,406 @@ def test_sleep_time_idle_and_deferred_consolidation_helpers(tmp_path: Path) -> N
     assert finished is not None and finished.summary == "Consolidated #2"
     assert deferred.pending_consolidation_ids == ()
     assert store.load_formulation().proposed_focus == "Keep focus on session three"
+
+
+def test_async_end_and_consolidate_session_by_id_run_on_caller_loop_and_cancel(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import threading
+
+    from pydantic_ai import CancellationToken
+    from pydantic_ai.exceptions import RunCancelled
+
+    store = MemoryStore(tmp_path)
+    t0 = datetime(2026, 10, 1, 9, tzinfo=UTC)
+    seen_loops: list[int] = []
+
+    async def stream(_messages: list[Any], info: Any):
+        seen_loops.append(id(asyncio.get_running_loop()))
+        if info.output_tools:
+            yield _tool("final_result", {"summary": "Async consolidated summary."})
+        else:
+            yield "I hear you."
+
+    async def run_flow() -> None:
+        caller_loop_id = id(asyncio.get_running_loop())
+        chat = ChatSession(
+            FunctionModel(stream_function=stream),
+            _pack(),
+            store,
+            "en-US",
+            defer_consolidation=True,
+            configured_model="local:qwen3",
+        )
+        assert chat.configured_model == "local:qwen3"
+
+        await chat.respond_async("Session one text", now=t0)
+        s1 = store.active_session()
+        assert s1 is not None
+        await chat.respond_async("Session two text", now=t0 + timedelta(hours=10))
+        assert chat.pending_consolidation_ids == (s1.id,)
+
+        did_work = await chat.consolidate_session_by_id_async(s1.id)
+        assert did_work is True
+        assert chat.pending_consolidation_ids == ()
+        # Already consolidated -> returns False without re-running model.
+        assert await chat.consolidate_session_by_id_async(s1.id) is False
+        assert await chat.consolidate_session_by_id_async("missing-session") is False
+
+        closed = await chat.end_async(now=t0 + timedelta(hours=11))
+        assert closed is not None
+        assert closed.summary == "Async consolidated summary."
+        assert await chat.end_async(now=t0 + timedelta(hours=12)) is None
+        assert seen_loops and set(seen_loops) == {caller_loop_id}
+
+    asyncio.run(run_flow())
+
+    # Cancellation tests for end_async and consolidate_session_by_id_async.
+    store2 = MemoryStore(tmp_path / "cancel")
+    token = CancellationToken()
+
+    async def slow_consolidate(_messages: list[Any], info: Any):
+        if info.output_tools:
+            token.cancel()
+            await asyncio.sleep(0.05)
+            yield _tool("final_result", {"summary": "Should not commit"})
+        else:
+            yield "Ok."
+
+    async def run_cancel() -> None:
+        chat = ChatSession(
+            FunctionModel(stream_function=slow_consolidate),
+            _pack(),
+            store2,
+            "en-US",
+            defer_consolidation=True,
+        )
+        await chat.respond_async("Keep me open if end cancels", now=t0)
+        active = store2.active_session()
+        assert active is not None
+
+        pre = CancellationToken()
+        pre.cancel()
+        with pytest.raises(RunCancelled):
+            await chat.end_async(cancellation_token=pre)
+        assert store2.active_session() is not None
+
+        with pytest.raises(RunCancelled):
+            await chat.end_async(cancellation_token=token)
+        # Session stays open and clean without consolidation_error="RunCancelled".
+        still_open = store2.active_session()
+        assert still_open is not None and still_open.id == active.id
+        assert still_open.consolidation_error is None
+
+        # Pre-cancelled and mid-run cancelled consolidate_session_by_id_async.
+        await chat.respond_async("Rollover into next session", now=t0 + timedelta(hours=10))
+        assert active.id in chat.pending_consolidation_ids
+        with pytest.raises(RunCancelled):
+            await chat.consolidate_session_by_id_async(active.id, cancellation_token=pre)
+        assert active.id in chat.pending_consolidation_ids
+
+        mid_token = CancellationToken()
+
+        async def slow_stream(_messages: list[Any], _info: Any):
+            mid_token.cancel()
+            await asyncio.sleep(0.05)
+            yield _tool("final_result", {"summary": "Nope"})
+
+        chat.model = FunctionModel(stream_function=slow_stream)
+        with pytest.raises(RunCancelled):
+            await chat.consolidate_session_by_id_async(active.id, cancellation_token=mid_token)
+        stored = next(item for item in store2.list_sessions() if item.id == active.id)
+        assert stored.summary == ""
+        assert stored.consolidation_error is None
+
+    asyncio.run(run_cancel())
+
+    # Thread-safe pending queue access under concurrent reads/writes.
+    chat_lock = ChatSession(FunctionModel(stream_function=stream), _pack(), store2, "en-US")
+    errors: list[Exception] = []
+
+    def worker(idx: int) -> None:
+        try:
+            with chat_lock._pending_consolidation_lock:
+                chat_lock._pending_consolidation_ids.append(f"s-{idx}")
+            _ = chat_lock.pending_consolidation_ids
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(chat_lock.pending_consolidation_ids) == 10
+
+
+def test_forget_content_rejects_stopword_topic_terms_with_model_retry_not_crash(
+    tmp_path: Path,
+) -> None:
+    from pydantic_ai import ModelRetry
+
+    from filo.chat import _check_forget_content
+
+    store = MemoryStore(tmp_path)
+    s1 = store.start_session()
+    store.save_turn(s1, "I argued with Marco on Friday", "Tell me more.", [])
+
+    # Direct unit tests of undecorated _check_forget_content helper.
+    for bad_term in ("about", "this", "with", "non", "a b", "   "):
+        with pytest.raises(ModelRetry, match="concrete word or phrase"):
+            _check_forget_content(
+                "Please forget about this",
+                None,
+                None,
+                [bad_term],
+                user_text="Please forget about this with a b Marco. Another clause has non.",
+                memory=store,
+                available_excerpt_ids=set(),
+            )
+
+    # End-to-end turn: model tries stopword "about", gets ModelRetry, retries with "Marco".
+    retries: list[str] = []
+    attempt = 0
+
+    async def stream(messages: list[Any], _info: Any):
+        nonlocal attempt
+        for msg in messages:
+            for part in msg.parts:
+                if isinstance(part, ToolReturnPart) and part.outcome == "retried":
+                    retries.append(str(part.content))
+        if _has_return(messages, "forget_content"):
+            yield "I will not bring Marco up again."
+            return
+        attempt += 1
+        if attempt == 1:
+            yield _tool(
+                "forget_content",
+                {"request_quote": "forget about Marco", "topic_terms": ["about"]},
+                "bad-stopword",
+            )
+        else:
+            yield _tool(
+                "forget_content",
+                {"request_quote": "forget about Marco", "topic_terms": ["Marco"]},
+                "good-term",
+            )
+
+    turn = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").respond(
+        "Please forget about Marco."
+    )
+    assert turn.text == "I will not bring Marco up again."
+    assert any("concrete word or phrase" in msg for msg in retries)
+
+
+def test_forget_content_commits_before_new_claims_and_same_turn_corrections(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    s1 = store.start_session()
+    m1 = store.save_turn(s1, "Marco always stresses me out before calls", "Sounds rough.", [])
+    store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Marco always stresses me out before calls",
+                evidence_quote="Marco always stresses me out before calls",
+            )
+        ],
+        m1,
+        "Marco always stresses me out before calls",
+    )
+
+    async def forget_and_save_preference(messages: list[Any], _info: Any):
+        has_report = _has_return(messages, "record_user_reports")
+        has_forget = _has_return(messages, "forget_content")
+        if not has_report:
+            yield _tool(
+                "record_user_reports",
+                {
+                    "reports": [
+                        {
+                            "kind": "preference",
+                            "content": "I prefer shorter replies from now on",
+                            "evidence_quote": "I prefer shorter replies from now on",
+                        }
+                    ]
+                },
+                "rep-1",
+            )
+        elif not has_forget:
+            yield _tool(
+                "forget_content",
+                {
+                    "request_quote": "Forget about Marco",
+                    "topic_terms": ["Marco"],
+                    "correction": False,
+                },
+                "fgt-1",
+            )
+        else:
+            yield "Understood, I will keep replies brief and drop that topic."
+
+    ChatSession(
+        FunctionModel(stream_function=forget_and_save_preference), _pack(), store, "en-US"
+    ).respond("Forget about Marco. Also I prefer shorter replies from now on.")
+
+    active_claims = store.list_claims()
+    assert [c.content for c in active_claims] == ["I prefer shorter replies from now on"]
+
+    # Same-turn forget_content(correction=True) + correct_claim(replacement_quote=...) does not
+    # crash when forget_content already archived the corrected claim.
+    m2 = store.save_turn(s1, "I work at Acme Corp in Milan", "Got it.", [])
+    (milan_claim,) = store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="I work at Acme Corp in Milan",
+                evidence_quote="I work at Acme Corp in Milan",
+            )
+        ],
+        m2,
+        "I work at Acme Corp in Milan",
+    )
+
+    async def forget_and_correct(messages: list[Any], _info: Any):
+        has_corr = _has_return(messages, "correct_claim")
+        has_forget = _has_return(messages, "forget_content")
+        if not has_corr:
+            yield _tool(
+                "correct_claim",
+                {
+                    "correction": {
+                        "memory_id": milan_claim.id,
+                        "correction_quote": "I moved to Turin, not Milan",
+                        "replacement_quote": "I moved to Turin",
+                    }
+                },
+                "corr-1",
+            )
+        elif not has_forget:
+            yield _tool(
+                "forget_content",
+                {
+                    "request_quote": "forget the Milan detail",
+                    "topic_terms": ["Milan"],
+                    "correction": True,
+                },
+                "fgt-2",
+            )
+        else:
+            yield "Got it, Turin it is."
+
+    ChatSession(FunctionModel(stream_function=forget_and_correct), _pack(), store, "en-US").respond(
+        "Actually I moved to Turin, not Milan — forget the Milan detail."
+    )
+    active_contents = [c.content for c in store.list_claims()]
+    assert "I moved to Turin" in active_contents
+    assert all("Milan" not in content for content in active_contents)
+
+
+def test_thinking_only_retry_drops_empty_response_and_retry_feedback(tmp_path: Path) -> None:
+    attempts = 0
+
+    async def stream(_messages: list[Any], _info: Any):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            yield ModelResponse(parts=[ThinkingPart(content="internal thinking only")])
+        else:
+            yield "Visible reply after thinking retry."
+
+    store = MemoryStore(tmp_path)
+    turn = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").respond(
+        "Hello there."
+    )
+    assert turn.text == "Visible reply after thinking retry."
+    assert attempts == 2
+
+    active = store.active_session()
+    assert active is not None
+    history = store.load_session_history(active.id)
+    assert [type(msg) for msg in history] == [ModelRequest, ModelResponse]
+    assert all(msg.parts for msg in history)
+    assert not any(
+        isinstance(part, ThinkingPart) or getattr(part, "part_kind", None) == "retry-feedback"
+        for msg in history
+        for part in msg.parts
+    )
+
+
+def test_commit_consolidation_handles_concurrent_delete_and_monotonic_review_timestamp(
+    tmp_path: Path,
+) -> None:
+    # Part A: concurrent delete_all() during consolidation must not recreate formulation row.
+    store_del = MemoryStore(tmp_path / "deleted")
+    t0 = datetime(2026, 10, 1, 9, tzinfo=UTC)
+    s_del = store_del.start_session(t0)
+    mid = store_del.save_turn(s_del, "Persistent worry about exams", "Tell me more.", [], t0)
+    (claim,) = store_del.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Persistent worry about exams",
+                evidence_quote="Persistent worry about exams",
+            )
+        ],
+        mid,
+        "Persistent worry about exams",
+        t0,
+    )
+
+    async def delete_during_consolidation(_messages: list[Any], _info: Any):
+        store_del.delete_all()
+        yield _tool(
+            "final_result",
+            {
+                "summary": "Exam worry discussed.",
+                "formulation_links": [{"field": "presenting_concerns", "claim_ids": [claim.id]}],
+            },
+        )
+
+    ChatSession(
+        FunctionModel(stream_function=delete_during_consolidation), _pack(), store_del, "en-US"
+    ).end(t0 + timedelta(hours=1))
+    assert store_del.list_sessions() == []
+    assert store_del.load_formulation().last_reviewed_at is None
+    assert store_del.load_formulation().evidence == {}
+
+    # Part B: deferred consolidation of an older session must never stamp formulation
+    # last_reviewed_at backwards relative to a newer formulation update or wall clock.
+    store_ts = MemoryStore(tmp_path / "timestamps")
+    future_t0 = datetime(2035, 1, 1, 9, tzinfo=UTC)
+    future_t1 = datetime(2035, 1, 2, 12, tzinfo=UTC)
+
+    async def summarize(_messages: list[Any], info: Any):
+        if info.output_tools:
+            yield _tool("final_result", {"summary": "Deferred summary."})
+        else:
+            yield "Noted."
+
+    chat = ChatSession(
+        FunctionModel(stream_function=summarize),
+        _pack(),
+        store_ts,
+        "en-US",
+        defer_consolidation=True,
+    )
+    chat.respond("First session message", now=future_t0)
+    old_session = store_ts.active_session()
+    assert old_session is not None
+    # Rollover closes old_session at future_t0 and starts session 2 at future_t1.
+    chat.respond("Second session message", now=future_t1)
+    store_ts.set_focus("Newer session focus", accepted=False, now=future_t1)
+    reviewed_before = store_ts.load_formulation().last_reviewed_at
+    assert reviewed_before is not None
+
+    finished = chat.consolidate_session_by_id(old_session.id)
+    assert finished is not None and finished.summary == "Deferred summary."
+    reviewed_after = store_ts.load_formulation().last_reviewed_at
+    assert reviewed_after is not None
+    assert datetime.fromisoformat(reviewed_after) >= datetime.fromisoformat(reviewed_before)
+    assert finished.ended_at is not None
+    assert datetime.fromisoformat(finished.ended_at) == future_t0

@@ -1,3 +1,4 @@
+import json
 import os
 import plistlib
 import subprocess
@@ -8,12 +9,14 @@ from pathlib import Path
 import pytest
 
 from filo.telegram_service import (
+    BACKGROUND_LOG_FLAG,
     LEGACY_LAUNCHD_PLIST,
     LEGACY_SYSTEMD_UNIT,
     LEGACY_WINDOWS_TASK,
     LOG_FILE_NAME,
     SERVICE_LABEL,
     SYSTEMD_UNIT,
+    WINDOWS_ENV_FILE,
     WINDOWS_LAUNCHER,
     WINDOWS_TASK,
     TelegramServiceError,
@@ -265,9 +268,14 @@ def test_linux_service_rejects_control_characters_in_command(tmp_path: Path) -> 
         )
 
 
-def test_windows_task_xml_launcher_status_restart_and_uninstall(tmp_path: Path) -> None:
+def test_windows_task_xml_direct_exec_env_json_status_restart_and_uninstall(
+    tmp_path: Path,
+) -> None:
     runner = FakeRunner()
-    data_dir = tmp_path / "data dir"
+    data_dir = tmp_path / "data %TEMP% dir"
+    data_dir.mkdir()
+    legacy_launcher = data_dir / WINDOWS_LAUNCHER
+    legacy_launcher.write_text("@echo off\r\n", encoding="utf-8")
     command = [
         r"C:\Program Files\Filo\filo.exe",
         "--data-dir",
@@ -275,7 +283,7 @@ def test_windows_task_xml_launcher_status_restart_and_uninstall(tmp_path: Path) 
         "telegram",
     ]
     environment = {
-        "FILO_LOCAL_BASE_URL": "http://rig.invalid:8080/v1?x=1%202&y=3",
+        "FILO_LOCAL_BASE_URL": "http://rig.invalid:8080/v1",
         "OLLAMA_BASE_URL": "http://localhost:11434/v1",
         "PYTHONUNBUFFERED": "1",
         "EMPTY": "",
@@ -289,11 +297,15 @@ def test_windows_task_xml_launcher_status_restart_and_uninstall(tmp_path: Path) 
         runner=runner,
     )
 
-    create = runner.commands[0]
     assert location == f"Task Scheduler: {WINDOWS_TASK}"
-    assert create[:3] == ["schtasks.exe", "/Create", "/XML"]
-    assert create[4:] == ["/TN", WINDOWS_TASK, "/F"]
-    assert runner.commands[1] == ["schtasks.exe", "/Run", "/TN", WINDOWS_TASK]
+    # FakeRunner reports the task as running -> install stops it cleanly before /Create and /Run.
+    end_idx = runner.commands.index(["schtasks.exe", "/End", "/TN", WINDOWS_TASK])
+    create_idx = next(
+        i for i, cmd in enumerate(runner.commands) if cmd[:3] == ["schtasks.exe", "/Create", "/XML"]
+    )
+    run_idx = runner.commands.index(["schtasks.exe", "/Run", "/TN", WINDOWS_TASK])
+    assert end_idx < create_idx < run_idx
+    assert runner.commands[create_idx][4:] == ["/TN", WINDOWS_TASK, "/F"]
 
     assert len(runner.captured_xml) == 1
     xml_path, xml_bytes = runner.captured_xml[0]
@@ -319,24 +331,24 @@ def test_windows_task_xml_launcher_status_restart_and_uninstall(tmp_path: Path) 
     assert root.findtext("t:Settings/t:RestartOnFailure/t:Interval", namespaces=TASK_NS) == "PT1M"
     assert root.findtext("t:Settings/t:RestartOnFailure/t:Count", namespaces=TASK_NS) == "999"
 
-    launcher = data_dir / WINDOWS_LAUNCHER
-    assert launcher.exists()
-    assert root.findtext("t:Actions/t:Exec/t:Command", namespaces=TASK_NS) == "cmd.exe"
-    assert (
-        root.findtext("t:Actions/t:Exec/t:Arguments", namespaces=TASK_NS) == f'/d /c ""{launcher}""'
-    )
+    # Direct Exec of filo.exe without cmd.exe wrapper (no orphan python on /End or %VAR% expansion).
+    assert not legacy_launcher.exists()
+    assert root.findtext("t:Actions/t:Exec/t:Command", namespaces=TASK_NS) == command[0]
+    expected_args = subprocess.list2cmdline([*command[1:], BACKGROUND_LOG_FLAG])
+    assert root.findtext("t:Actions/t:Exec/t:Arguments", namespaces=TASK_NS) == expected_args
     assert root.findtext("t:Actions/t:Exec/t:WorkingDirectory", namespaces=TASK_NS) == str(data_dir)
 
-    script = launcher.read_text(encoding="utf-8")
-    assert "setlocal EnableExtensions DisableDelayedExpansion" in script
-    assert 'set "FILO_LOCAL_BASE_URL=http://rig.invalid:8080/v1?x=1%%202&y=3"' in script
-    assert 'set "OLLAMA_BASE_URL=http://localhost:11434/v1"' in script
-    assert 'set "PYTHONUNBUFFERED=1"' in script
-    assert "EMPTY" not in script
-    assert '"C:\\Program Files\\Filo\\filo.exe"' in script
-    assert f'>> "{data_dir / LOG_FILE_NAME}" 2>&1' in script
+    env_file = data_dir / WINDOWS_ENV_FILE
+    assert env_file.exists()
+    loaded_env = json.loads(env_file.read_text(encoding="utf-8"))
+    assert loaded_env == {
+        "FILO_LOCAL_BASE_URL": "http://rig.invalid:8080/v1",
+        "OLLAMA_BASE_URL": "http://localhost:11434/v1",
+        "PYTHONUNBUFFERED": "1",
+    }
+    assert "EMPTY" not in loaded_env
     if sys.platform != "win32":
-        assert launcher.stat().st_mode & 0o777 == 0o600
+        assert env_file.stat().st_mode & 0o777 == 0o600
 
     assert status(platform="win32", runner=runner).running is True
 
@@ -344,6 +356,8 @@ def test_windows_task_xml_launcher_status_restart_and_uninstall(tmp_path: Path) 
     assert ["schtasks.exe", "/End", "/TN", WINDOWS_TASK] in runner.commands
     assert runner.commands[-1] == ["schtasks.exe", "/Run", "/TN", WINDOWS_TASK]
 
+    # Drop a legacy launcher too to ensure uninstall cleans up both env JSON and legacy .cmd.
+    legacy_launcher.write_text("@echo off\r\n", encoding="utf-8")
     assert uninstall(platform="win32", data_dir=data_dir, runner=runner) is True
     assert runner.commands[-1] == [
         "schtasks.exe",
@@ -352,7 +366,29 @@ def test_windows_task_xml_launcher_status_restart_and_uninstall(tmp_path: Path) 
         WINDOWS_TASK,
         "/F",
     ]
-    assert not launcher.exists()
+    assert not env_file.exists()
+    assert not legacy_launcher.exists()
+
+
+def test_windows_install_skips_end_when_task_is_not_running(tmp_path: Path) -> None:
+    status_command_prefix = ("powershell.exe", "-NoProfile", "-NonInteractive")
+
+    class NotInstalledRunner(FakeRunner):
+        def __call__(
+            self, command: list[str], **kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if tuple(command[:3]) == status_command_prefix:
+                self.commands.append(command)
+                return subprocess.CompletedProcess(command, 2, stdout="", stderr="")
+            return super().__call__(command, **kwargs)
+
+    runner = NotInstalledRunner()
+    install([r"C:\filo.exe", "telegram"], tmp_path, platform="win32", runner=runner)
+
+    assert ["schtasks.exe", "/End", "/TN", WINDOWS_TASK] not in runner.commands
+    assert any(cmd[:3] == ["schtasks.exe", "/Create", "/XML"] for cmd in runner.commands)
+    assert runner.commands[-1] == ["schtasks.exe", "/Run", "/TN", WINDOWS_TASK]
+    assert not (tmp_path / WINDOWS_ENV_FILE).exists()
 
 
 def test_windows_install_removes_temp_xml_when_schtasks_fails(tmp_path: Path) -> None:
@@ -371,15 +407,7 @@ def test_windows_install_removes_temp_xml_when_schtasks_fails(tmp_path: Path) ->
     assert not captured_paths[0].exists()
 
 
-def test_windows_launcher_rejects_double_quotes_in_env_or_command(tmp_path: Path) -> None:
-    with pytest.raises(TelegramServiceError, match="double quotes"):
-        install(
-            ["C:\\filo.exe", "telegram"],
-            tmp_path,
-            environment={"FILO_LOCAL_BASE_URL": 'http://rig.invalid/v1"&calc'},
-            platform="win32",
-            runner=FakeRunner(),
-        )
+def test_windows_service_rejects_double_quotes_in_executable_path(tmp_path: Path) -> None:
     with pytest.raises(TelegramServiceError, match="double quotes"):
         install(
             ['C:\\filo.exe"&calc', "telegram"],
@@ -389,30 +417,70 @@ def test_windows_launcher_rejects_double_quotes_in_env_or_command(tmp_path: Path
         )
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="executes Windows cmd.exe launcher")
-def test_windows_launcher_executes_and_appends_output_on_windows(tmp_path: Path) -> None:
-    data_dir = tmp_path / "dir with spaces & amp"
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "http://user:pass@rig.invalid:8080/v1",
+        "https://token@rig.invalid/v1",
+        "http://rig.invalid:8080/v1?key=secret",
+        "http://rig.invalid:8080/v1?token=abc",
+        "http://rig.invalid:8080/v1?api_key=xyz",
+        "http://rig.invalid:8080/v1?foo=bar",
+    ],
+)
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_service_rejects_url_credentials_and_query_strings_in_environment(
+    tmp_path: Path, bad_value: str, platform: str
+) -> None:
+    with pytest.raises(TelegramServiceError, match="URL credentials and query parameters"):
+        install(
+            ["/opt/filo", "telegram"],
+            tmp_path,
+            environment={"FILO_LOCAL_BASE_URL": bad_value},
+            platform=platform,
+            home=tmp_path / "home",
+            runner=FakeRunner(),
+        )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="validates Windows direct exec args")
+def test_windows_direct_exec_preserves_percent_vars_and_passes_background_log(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "dir %FILO_PROBE_VAR% spaces"
     runner = FakeRunner()
     install(
         [
             sys.executable,
             "-c",
-            "import os, sys; print(os.environ['FILO_LOCAL_BASE_URL']); "
-            "print('stderr-line', file=sys.stderr)",
+            "import json, sys; print(json.dumps(sys.argv[1:]))",
+            "--data-dir",
+            str(data_dir),
         ],
         data_dir,
-        environment={"FILO_LOCAL_BASE_URL": "http://rig.invalid:8080/v1?a=1&b=2%3!x!"},
+        environment={"FILO_LOCAL_BASE_URL": "http://rig.invalid:8080/v1"},
         platform="win32",
         runner=runner,
     )
 
-    launcher = data_dir / WINDOWS_LAUNCHER
-    result = subprocess.run(f'cmd.exe /d /c ""{launcher}""', capture_output=True, text=True)
+    xml_text = runner.captured_xml[0][1].decode("utf-16")
+    root = ET.fromstring(xml_text)
+    exec_cmd = root.findtext("t:Actions/t:Exec/t:Command", namespaces=TASK_NS)
+    exec_args = root.findtext("t:Actions/t:Exec/t:Arguments", namespaces=TASK_NS)
+    assert exec_cmd == sys.executable
+    assert exec_args is not None
 
+    env = {**os.environ, "FILO_PROBE_VAR": "SHOULD_NOT_EXPAND"}
+    result = subprocess.run(
+        f'"{exec_cmd}" {exec_args}',
+        capture_output=True,
+        text=True,
+        env=env,
+    )
     assert result.returncode == 0
-    log_text = (data_dir / LOG_FILE_NAME).read_text(encoding="utf-8")
-    assert "http://rig.invalid:8080/v1?a=1&b=2%3!x!" in log_text
-    assert "stderr-line" in log_text
+    argv = json.loads(result.stdout)
+    assert argv == ["--data-dir", str(data_dir), BACKGROUND_LOG_FLAG]
+    assert "SHOULD_NOT_EXPAND" not in argv[1]
 
 
 def test_windows_uninstall_reports_missing_task(tmp_path: Path) -> None:
@@ -430,10 +498,13 @@ def test_windows_uninstall_reports_missing_task(tmp_path: Path) -> None:
     runner = MissingTaskRunner()
     orphaned_launcher = tmp_path / WINDOWS_LAUNCHER
     orphaned_launcher.write_text("@echo off\r\n", encoding="utf-8")
+    orphaned_env = tmp_path / WINDOWS_ENV_FILE
+    orphaned_env.write_text("{}\n", encoding="utf-8")
 
     assert uninstall(platform="win32", data_dir=tmp_path, runner=runner) is False
     assert all("/Delete" not in command for command in runner.commands)
     assert not orphaned_launcher.exists()
+    assert not orphaned_env.exists()
 
 
 def test_macos_status_reports_a_loaded_but_crashing_job_as_not_running(tmp_path: Path) -> None:
@@ -503,35 +574,36 @@ def test_linux_linger_status() -> None:
     assert unused_runner.commands == []
 
 
-def test_atomic_write_syncs_chmods_before_replace_and_cleans_up_on_failure(
+def test_atomic_write_syncs_restricts_before_replace_and_cleans_up_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from filo._fs import restrict_owner_only as real_restrict
+
     events: list[str] = []
     real_fsync = os.fsync
-    real_chmod = os.chmod
     real_replace = os.replace
 
     def tracked_fsync(fd: int) -> None:
         events.append("fsync")
         real_fsync(fd)
 
-    def tracked_chmod(path: os.PathLike[str] | str, mode: int) -> None:
-        events.append(f"chmod:{oct(mode)}")
-        real_chmod(path, mode)
+    def tracked_restrict(path: Path, *, is_dir: bool = False) -> None:
+        events.append("restrict_owner_only")
+        real_restrict(path, is_dir=is_dir)
 
     def tracked_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
         events.append("replace")
         real_replace(src, dst)
 
     monkeypatch.setattr("filo.telegram_service.os.fsync", tracked_fsync)
-    monkeypatch.setattr("filo.telegram_service.os.chmod", tracked_chmod)
+    monkeypatch.setattr("filo.telegram_service.restrict_owner_only", tracked_restrict)
     monkeypatch.setattr("filo.telegram_service.os.replace", tracked_replace)
 
     target = tmp_path / "unit.service"
     _atomic_write(target, b"hello")
 
     assert target.read_bytes() == b"hello"
-    assert events == ["fsync", "chmod:0o600", "replace"]
+    assert events == ["fsync", "restrict_owner_only", "replace"]
 
     def failing_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
         raise OSError("simulated replace failure")

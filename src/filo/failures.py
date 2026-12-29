@@ -167,6 +167,7 @@ _PROVIDER_ALIASES = {
     "google-vertex": "google",
     "gemini": "google",
     "openrouter": "openrouter",
+    "deepseek": "deepseek",
     "ollama": "ollama",
     "local": "local",
 }
@@ -176,6 +177,7 @@ _PROVIDER_LABELS = {
     "anthropic": "Anthropic",
     "google": "Google",
     "openrouter": "OpenRouter",
+    "deepseek": "DeepSeek",
     "ollama": "Ollama",
     "local": "local",
 }
@@ -238,8 +240,9 @@ def _classify(
 
     has_quota_error = any(isinstance(item, ModelQuotaExceededError) for item in chain)
     has_reset = any(_reset_at(detail, now) is not None for detail in details)
-    if codes & _CODEX_USAGE_LIMIT_TYPES or (
-        has_quota_error and (resolved_provider == "codex" or has_reset)
+    is_codex_limit = bool(codes & _CODEX_USAGE_LIMIT_TYPES)
+    if resolved_provider in {None, "codex"} and (
+        is_codex_limit or (has_quota_error and (resolved_provider == "codex" or has_reset))
     ):
         reset = next((at for detail in details if (at := _reset_at(detail, now))), None)
         return Failure(
@@ -250,6 +253,7 @@ def _classify(
         )
     if (
         has_quota_error
+        or is_codex_limit
         or 402 in statuses
         or codes & _QUOTA_CODES
         or _is_quota_detail(statuses, codes, details)
@@ -381,6 +385,13 @@ def _provider_from_model(model: str | None) -> str | None:
     return _normalize_provider(prefix)
 
 
+def _known_provider_from_model(model: str | None) -> str | None:
+    if not model or not isinstance(model, str) or ":" not in model:
+        return None
+    prefix, _, _rest = model.partition(":")
+    return _PROVIDER_ALIASES.get(prefix.strip().lower())
+
+
 def _infer_provider(
     provider: str | None, model: str | None, chain: list[BaseException]
 ) -> str | None:
@@ -390,10 +401,8 @@ def _infer_provider(
         return from_model
     for item in chain:
         model_name = getattr(item, "model_name", None)
-        if isinstance(model_name, str) and ":" in model_name:
-            inferred = _provider_from_model(model_name)
-            if inferred is not None:
-                return inferred
+        if (inferred := _known_provider_from_model(model_name)) is not None:
+            return inferred
     if any(isinstance(item, AuthError) for item in chain) or any(
         type(item).__name__ == "CredentialsRefreshError" for item in chain
     ):
@@ -473,13 +482,12 @@ def _is_model_auth_error(chain: list[BaseException], codes: set[str]) -> bool:
     for item in chain:
         if not isinstance(item, ModelAuthenticationError):
             continue
-        # PydanticAI categorizes every HTTP 403 as ModelAuthenticationError; keep raw HTML/text
-        # proxy challenges as non-auth refusals when no auth error code is present.
+        # PydanticAI categorizes every HTTP 403 as ModelAuthenticationError; require an explicit
+        # auth error code so regional blocks, proxy challenges, and bare 403s stay non-auth
+        # refusals rather than login failures.
         if (
             isinstance(item, ModelHTTPError)
             and item.status_code == 403
-            and _error_detail(item) is None
-            and isinstance(item.body, str | bytes)
             and not (codes & _AUTH_CODES)
         ):
             continue

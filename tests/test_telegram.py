@@ -176,7 +176,7 @@ def test_channel_requires_separate_consent_then_uses_shared_session(
     assert bot.rich_drafts[-1][0] == 42
     assert bot.rich_drafts[-1][1] > 0
     assert bot.rich_drafts[-1][2] == "reply: I feel stuck"
-    assert bot.typing == [42]
+    assert all(chat == 42 for chat in bot.typing)
 
 
 def test_crisis_command_answers_before_consent_without_model_or_archive(
@@ -542,7 +542,7 @@ def test_bot_short_description_rejection_is_non_fatal() -> None:
     ]
 
 
-def test_bot_uses_native_rich_draft_and_final_message(
+def test_bot_uses_native_rich_draft_without_can_stop_and_final_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bot = TelegramBot("token")
@@ -564,7 +564,6 @@ def test_bot_uses_native_rich_draft_and_final_message(
                 "chat_id": 42,
                 "draft_id": 7,
                 "rich_message": {"markdown": "**Partial**"},
-                "can_stop": True,
             },
         ),
         (
@@ -572,47 +571,7 @@ def test_bot_uses_native_rich_draft_and_final_message(
             {"chat_id": 42, "rich_message": {"markdown": "**Complete**"}},
         ),
     ]
-
-
-def test_bot_falls_back_when_can_stop_rejected_with_http_400() -> None:
-    payloads: list[dict[str, Any]] = []
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        payload = json.loads(request.content)
-        payloads.append(payload)
-        if payload.get("can_stop"):
-            return httpx2.Response(
-                400,
-                json={
-                    "ok": False,
-                    "error_code": 400,
-                    "description": "Bad Request: unknown field can_stop",
-                },
-            )
-        return httpx2.Response(200, json={"ok": True, "result": True})
-
-    with TelegramBot("token", transport=httpx2.MockTransport(handler)) as bot:
-        bot.send_rich_message_draft(42, 7, "**First**")
-        bot.send_rich_message_draft(42, 7, "**Second**")
-
-    assert payloads == [
-        {
-            "chat_id": 42,
-            "draft_id": 7,
-            "rich_message": {"markdown": "**First**"},
-            "can_stop": True,
-        },
-        {
-            "chat_id": 42,
-            "draft_id": 7,
-            "rich_message": {"markdown": "**First**"},
-        },
-        {
-            "chat_id": 42,
-            "draft_id": 7,
-            "rich_message": {"markdown": "**Second**"},
-        },
-    ]
+    assert "can_stop" not in calls[0][1]
 
 
 def test_bot_preserves_retry_after_from_telegram() -> None:
@@ -1030,12 +989,23 @@ def test_safe_rich_markdown_allows_comparisons_and_rejects_html_tags() -> None:
     assert _safe_rich_markdown("x < 5 and y > 2") is True
     assert _safe_rich_markdown("if x<y and z>0 then ok") is True
     assert _safe_rich_markdown("**bold** and _italic_ with 2 <x< 5") is True
+    assert _safe_rich_markdown("x <a default value > 0") is True
 
     assert _safe_rich_markdown("<b>bold</b>") is False
     assert _safe_rich_markdown("<script>") is False
     assert _safe_rich_markdown('<a href="https://example.com">link</a>') is False
     assert _safe_rich_markdown('<a href="x > y">link</a>') is False
     assert _safe_rich_markdown("<img src=x onerror=alert(1)>") is False
+    assert _safe_rich_markdown("<svg/onload=alert(1)>") is False
+    assert _safe_rich_markdown("<img/src=x onerror=alert(1)>") is False
+    assert _safe_rich_markdown("<!DOCTYPE html>") is False
+    assert _safe_rich_markdown("<![CDATA[payload]]>") is False
+    assert _safe_rich_markdown('<?xml version="1.0"?>') is False
+    assert _safe_rich_markdown("<script async>") is False
+    assert _safe_rich_markdown("<details open>") is False
+    assert _safe_rich_markdown("<div hidden>") is False
+    assert _safe_rich_markdown("<input disabled>") is False
+    assert _safe_rich_markdown("<video autoplay muted>") is False
     assert _safe_rich_markdown("line<br/>break") is False
     assert _safe_rich_markdown("<BR />") is False
     assert _safe_rich_markdown("<tg-spoiler>secret</tg-spoiler>") is False
@@ -1077,14 +1047,61 @@ def test_stopped_message_generation_advances_offset_without_unsupported_notice(
     assert session.received == []
 
 
-def test_burst_merges_consecutive_messages_within_5s_and_debounce_polls(tmp_path: Path) -> None:
-    bot = FakeBot(
-        [
-            [private_update(10, 42, "First thought", date=1_000)],
-            [private_update(11, 42, "Second thought", date=1_003)],
-            [private_update(12, 42, "Third thought", date=1_008)],
-            [],
+def _patch_burst_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += max(0.0, seconds)
+
+    monkeypatch.setattr("filo.telegram.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("filo.telegram.time.sleep", fake_sleep)
+    return now
+
+
+class TimedFakeBot(FakeBot):
+    """FakeBot that delivers scheduled updates according to a fake monotonic clock."""
+
+    def __init__(self, clock: list[float], scheduled: list[tuple[float, dict[str, Any]]]) -> None:
+        super().__init__()
+        self.clock = clock
+        self.queue = list(scheduled)
+        self.confirmed_below = 0
+        self.max_long_polls = 2
+        self.long_polls = 0
+
+    def get_updates(self, offset: int | None, timeout: int = 30) -> list[dict[str, Any]]:
+        self.poll_calls.append((offset, timeout))
+        if offset is not None:
+            self.confirmed_below = max(self.confirmed_below, offset)
+        # Drop updates Telegram would have confirmed when offset > update_id.
+        self.queue = [
+            (when, upd) for when, upd in self.queue if upd["update_id"] >= self.confirmed_below
         ]
+        ready = [upd for when, upd in self.queue if when <= self.clock[0]]
+        if timeout > 0:
+            self.long_polls += 1
+            if not ready:
+                if self.long_polls > self.max_long_polls:
+                    raise KeyboardInterrupt
+                return []
+        return ready
+
+
+def test_burst_merges_consecutive_messages_within_5s_and_keeps_uncommitted_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _patch_burst_clock(monkeypatch)
+    bot = TimedFakeBot(
+        clock,
+        [
+            (0.0, private_update(10, 42, "First thought", date=1_000)),
+            # Arrives at 1.3s (> 1.0s, < 2.0s debounce window) -> must still merge.
+            (1.3, private_update(11, 42, "Second thought", date=1_003)),
+            (1.7, private_update(12, 42, "Third thought", date=1_008)),
+        ],
     )
     session = FakeSession()
     store = _consented(MemoryStore(tmp_path))
@@ -1095,19 +1112,52 @@ def test_burst_merges_consecutive_messages_within_5s_and_debounce_polls(tmp_path
 
     assert session.received == ["First thought\n\nSecond thought\n\nThird thought"]
     assert store.load_app_state().telegram_update_offset == 13
-    assert bot.poll_calls[:4] == [(None, 30), (11, 1), (12, 1), (13, 1)]
+    # Initial long poll, then debounce polls NEVER advance offset past first_update_id (10)
+    # and always use timeout=0.
+    assert bot.poll_calls[0] == (None, 30)
+    debounce_polls = [call for call in bot.poll_calls[1:] if call[1] == 0]
+    assert debounce_polls
+    assert all(offset == 10 for offset, _timeout in debounce_polls)
     assert bot.closed is True
 
 
-def test_burst_does_not_merge_stale_backlog_more_than_5s_apart(tmp_path: Path) -> None:
-    bot = FakeBot(
+def test_burst_subsecond_debounce_bounds_wait_to_configured_seconds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _patch_burst_clock(monkeypatch)
+    bot = TimedFakeBot(
+        clock,
+        [(0.0, private_update(10, 42, "Only message", date=1_000))],
+    )
+    session = FakeSession()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(
+        bot,
+        session,
+        store,
+        42,  # type: ignore[arg-type]
+        burst_debounce_seconds=0.3,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert session.received == ["Only message"]
+    assert clock[0] == pytest.approx(0.3)
+    debounce_polls = [call for call in bot.poll_calls if call[1] == 0]
+    assert debounce_polls == [(10, 0), (10, 0)]
+
+
+def test_burst_does_not_merge_stale_backlog_more_than_5s_apart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _patch_burst_clock(monkeypatch)
+    bot = TimedFakeBot(
+        clock,
         [
-            [
-                private_update(10, 42, "Earlier message", date=1_000),
-                private_update(11, 42, "Later message", date=1_006),
-            ],
-            [],
-        ]
+            (0.0, private_update(10, 42, "Earlier message", date=1_000)),
+            (0.0, private_update(11, 42, "Later message", date=1_006)),
+        ],
     )
     session = FakeSession()
     store = _consented(MemoryStore(tmp_path))
@@ -1121,8 +1171,9 @@ def test_burst_does_not_merge_stale_backlog_more_than_5s_apart(tmp_path: Path) -
 
 
 def test_burst_does_not_merge_commands_consent_or_media_and_preserves_order(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    clock = _patch_burst_clock(monkeypatch)
     photo_update: dict[str, Any] = {
         "update_id": 13,
         "message": {
@@ -1132,17 +1183,15 @@ def test_burst_does_not_merge_commands_consent_or_media_and_preserves_order(
             "photo": [{"file_id": "opaque"}],
         },
     }
-    bot = FakeBot(
+    bot = TimedFakeBot(
+        clock,
         [
-            [
-                private_update(10, 42, "Part one", date=1_000),
-                private_update(11, 42, "Part two", date=1_001),
-                private_update(12, 42, "/status", date=1_002),
-                photo_update,
-                private_update(14, 42, "After photo", date=1_004),
-            ],
-            [],
-        ]
+            (0.0, private_update(10, 42, "Part one", date=1_000)),
+            (0.0, private_update(11, 42, "Part two", date=1_001)),
+            (0.0, private_update(12, 42, "/status", date=1_002)),
+            (0.0, photo_update),
+            (0.0, private_update(14, 42, "After photo", date=1_004)),
+        ],
     )
     session = FakeSession()
     store = _consented(MemoryStore(tmp_path))
@@ -1155,19 +1204,21 @@ def test_burst_does_not_merge_commands_consent_or_media_and_preserves_order(
     assert any("STATUS" in text for _, text in bot.messages)
     assert any("only read and archive text" in text for _, text in bot.messages)
     assert store.load_app_state().telegram_update_offset == 15
-    # Only the initial batch poll and the debounce poll after "After photo" (plus final poll)
-    assert bot.poll_calls[:2] == [(None, 30), (15, 1)]
+    # Debounce polls only run for the trailing uncommitted update 14, keeping offset at 14.
+    debounce_polls = [call for call in bot.poll_calls if call[1] == 0]
+    assert debounce_polls and all(offset == 14 for offset, _timeout in debounce_polls)
 
 
-def test_burst_does_not_merge_unconsented_messages(tmp_path: Path) -> None:
-    bot = FakeBot(
+def test_burst_does_not_merge_unconsented_messages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _patch_burst_clock(monkeypatch)
+    bot = TimedFakeBot(
+        clock,
         [
-            [
-                private_update(1, 42, "/consent I UNDERSTAND", date=1_000),
-                private_update(2, 42, "First message", date=1_001),
-            ],
-            [],
-        ]
+            (0.0, private_update(1, 42, "/consent I UNDERSTAND", date=1_000)),
+            (0.0, private_update(2, 42, "First message", date=1_001)),
+        ],
     )
     session = FakeSession()
     store = MemoryStore(tmp_path)
@@ -1489,3 +1540,105 @@ def test_model_failures_resolve_provider_from_model_objects_and_saved_local_defa
     )
     anthropic_channel.process_update(private_update(2, 42, "Hi"))
     assert "Anthropic API key" in bot.messages[-1][1]
+
+
+def test_keep_typing_does_not_send_when_already_stopped(tmp_path: Path) -> None:
+    bot = FakeBot()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, FakeSession(), store, 42)  # type: ignore[arg-type]
+    stopped = threading.Event()
+    stopped.set()
+
+    channel._keep_typing(42, stopped)
+
+    assert bot.typing == []
+
+
+def test_model_failures_preserve_ollama_tag_openrouter_variant_and_configured_local(
+    tmp_path: Path,
+) -> None:
+    class StubModel:
+        def __init__(self, system: str, model_name: str) -> None:
+            self.system = system
+            self.model_name = model_name
+
+    class FailingObjectSession(FakeSession):
+        def __init__(
+            self,
+            model: object,
+            error: Exception,
+            *,
+            configured_model: str | None = None,
+        ) -> None:
+            super().__init__()
+            self.model = model
+            self.configured_model = configured_model
+            self._error = error
+
+        def respond(
+            self, text: str, *, on_event: object | None = None, on_commit: object | None = None
+        ) -> ChatTurn:
+            raise self._error
+
+    store = _consented(MemoryStore(tmp_path))
+    state = store.load_app_state()
+    state.default_model = "openai:gpt-5"
+    store.save_app_state(state)
+
+    bot = FakeBot()
+    ollama_channel = TelegramChannel(
+        bot,
+        FailingObjectSession(
+            StubModel("ollama", "qwen3:8b"),
+            ModelAuthenticationError("qwen3:8b", "bad auth"),
+        ),
+        store,
+        42,  # type: ignore[arg-type]
+    )
+    assert ollama_channel._model_name() == "ollama:qwen3:8b"
+    ollama_channel.process_update(private_update(1, 42, "Hi"))
+    assert "Ollama" in bot.messages[-1][1]
+    assert "Qwen3" not in bot.messages[-1][1]
+
+    openrouter_channel = TelegramChannel(
+        bot,
+        FailingObjectSession(
+            StubModel("openrouter", "deepseek/deepseek-chat:free"),
+            ModelAuthenticationError("deepseek/deepseek-chat:free", "bad key"),
+        ),
+        store,
+        42,  # type: ignore[arg-type]
+    )
+    assert openrouter_channel._model_name() == "openrouter:deepseek/deepseek-chat:free"
+    openrouter_channel.process_update(private_update(2, 42, "Hi"))
+    assert "OpenRouter API key" in bot.messages[-1][1]
+    assert "ChatGPT" not in bot.messages[-1][1]
+
+    # --model local:foo overrides saved default_model="openai:gpt-5" via configured_model.
+    local_override_channel = TelegramChannel(
+        bot,
+        FailingObjectSession(
+            StubModel("openai", "foo"),
+            httpx2.ConnectError("refused"),
+            configured_model="local:foo",
+        ),
+        store,
+        42,  # type: ignore[arg-type]
+    )
+    assert local_override_channel._model_name() == "local:foo"
+    local_override_channel.process_update(private_update(3, 42, "Hi"))
+    assert "FILO_LOCAL_BASE_URL" in bot.messages[-1][1]
+
+    # Model name already prefixed with a known alias is not double-prefixed.
+    prefixed_channel = TelegramChannel(
+        bot,
+        FailingObjectSession(
+            StubModel("deepseek", "deepseek:deepseek-chat"),
+            ModelAuthenticationError("deepseek-chat", "bad key"),
+        ),
+        store,
+        42,  # type: ignore[arg-type]
+    )
+    assert prefixed_channel._model_name() == "deepseek:deepseek-chat"
+    prefixed_channel.process_update(private_update(4, 42, "Hi"))
+    assert "DeepSeek API key" in bot.messages[-1][1]

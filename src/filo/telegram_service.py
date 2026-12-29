@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import codecs
-import ctypes
 import getpass
+import json
 import os
 import plistlib
 import re
@@ -17,13 +17,17 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from urllib.parse import urlsplit
+
+from filo._fs import atomic_write_text, restrict_owner_only
 
 SERVICE_LABEL = "io.github.matteodante.filo.telegram"
 SYSTEMD_UNIT = "filo-telegram.service"
 WINDOWS_TASK = "Filo Telegram"
+WINDOWS_ENV_FILE = "filo-telegram-env.json"
 WINDOWS_LAUNCHER = "filo-telegram-launcher.cmd"
 LOG_FILE_NAME = "filo-telegram.log"
+BACKGROUND_LOG_FLAG = "--background-log"
 # Therapist, the product's earlier name, installed its listener under these names. An upgrade
 # leaves it running, and two listeners on one bot make each other fail.
 LEGACY_LAUNCHD_PLIST = "io.github.matteodante.therapist.telegram.plist"
@@ -33,6 +37,11 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 _TASK_XML_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_URL_CREDENTIALS_RE = re.compile(r"://[^/\s]*@")
+_QUERY_SECRET_RE = re.compile(
+    r"[?&](?:api_?key|key|token|secret|password|passwd|auth)=",
+    re.IGNORECASE,
+)
 _SECRET_NAME_TOKENS = frozenset(
     {
         "SECRET",
@@ -122,11 +131,23 @@ def install(
     if platform.startswith("win"):
         _validate_command(command)
         data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        launcher_path = data_dir / WINDOWS_LAUNCHER
-        log_path = data_dir / LOG_FILE_NAME
-        launcher_script = _windows_launcher_script(command, log_path, environment)
-        _atomic_write(launcher_path, launcher_script.encode("utf-8"))
-        xml_bytes = _windows_task_xml(launcher_path, data_dir)
+        restrict_owner_only(data_dir, is_dir=True)
+        # Stop any running instance first so MultipleInstancesPolicy=IgnoreNew cannot skip
+        # starting the updated task definition and environment.
+        current = status(platform=platform, home=home, runner=runner)
+        if current.running:
+            _stop_windows_task(platform=platform, runner=runner)
+        env_path = data_dir / WINDOWS_ENV_FILE
+        if environment:
+            atomic_write_text(
+                env_path,
+                json.dumps(dict(environment), ensure_ascii=False, indent=2) + "\n",
+            )
+        else:
+            env_path.unlink(missing_ok=True)
+        with suppress(OSError):
+            (data_dir / WINDOWS_LAUNCHER).unlink(missing_ok=True)
+        xml_bytes = _windows_task_xml(command, data_dir)
         xml_path = _write_temp_file(data_dir, xml_bytes, prefix=".filo-task-", suffix=".xml")
         try:
             _run(
@@ -180,15 +201,21 @@ def uninstall(
                 ["systemctl", "--user", "disable", "--now", SYSTEMD_UNIT],
             )
     elif platform.startswith("win"):
-        launcher = _windows_launcher_path(data_dir=data_dir, home=home, runner=runner)
+        env_file = _windows_data_file(WINDOWS_ENV_FILE, data_dir=data_dir, home=home, runner=runner)
+        launcher = _windows_data_file(WINDOWS_LAUNCHER, data_dir=data_dir, home=home, runner=runner)
         current = status(platform=platform, home=resolved_home, runner=runner)
         if not current.installed:
-            if data_dir is not None and launcher is not None:
-                launcher.unlink(missing_ok=True)
+            if data_dir is not None:
+                if env_file is not None:
+                    env_file.unlink(missing_ok=True)
+                if launcher is not None:
+                    launcher.unlink(missing_ok=True)
             return False
         if current.running:
-            _run(runner, ["schtasks.exe", "/End", "/TN", WINDOWS_TASK])
+            _stop_windows_task(platform=platform, runner=runner)
         _run(runner, ["schtasks.exe", "/Delete", "/TN", WINDOWS_TASK, "/F"])
+        if env_file is not None:
+            env_file.unlink(missing_ok=True)
         if launcher is not None:
             launcher.unlink(missing_ok=True)
         return True
@@ -220,7 +247,7 @@ def restart(
         if not current.installed:
             raise TelegramServiceError("The Windows background task is not installed.")
         if current.running:
-            _run(runner, ["schtasks.exe", "/End", "/TN", WINDOWS_TASK])
+            _stop_windows_task(platform=platform, runner=runner)
         _run(runner, ["schtasks.exe", "/Run", "/TN", WINDOWS_TASK])
     else:
         raise TelegramServiceError(
@@ -345,18 +372,28 @@ def _current_user() -> str | None:
     return user or None
 
 
-def _windows_launcher_path(
-    *, data_dir: Path | None, home: Path | None, runner: Runner
+def _windows_data_file(
+    filename: str, *, data_dir: Path | None, home: Path | None, runner: Runner
 ) -> Path | None:
     if data_dir is not None:
-        return data_dir / WINDOWS_LAUNCHER
+        return data_dir / filename
     if home is not None:
-        return home / ".filo" / WINDOWS_LAUNCHER
+        return home / ".filo" / filename
     if runner is subprocess.run:
         configured = os.getenv("FILO_DATA_DIR")
         base = Path(configured) if configured else Path.home() / ".filo"
-        return base / WINDOWS_LAUNCHER
+        return base / filename
     return None
+
+
+def _stop_windows_task(*, platform: str, runner: Runner, attempts: int = 30) -> None:
+    _run(runner, ["schtasks.exe", "/End", "/TN", WINDOWS_TASK])
+    if runner is not subprocess.run:
+        return
+    for _ in range(attempts):
+        if not status(platform=platform, runner=runner).running:
+            return
+        time.sleep(0.1)
 
 
 def _await_launchd_unload(runner: Runner, domain: str, attempts: int = 40) -> None:
@@ -398,8 +435,7 @@ def _write_temp_file(directory: Path, payload: bytes, *, prefix: str, suffix: st
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
-        _restrict_windows_owner_only(tmp_path)
+        restrict_owner_only(tmp_path)
         created = tmp_path
         tmp_path = None
         return created
@@ -424,82 +460,19 @@ def _atomic_write(path: Path, payload: bytes) -> None:
         raise
 
 
-def _restrict_windows_owner_only(path: Path) -> None:
-    """Restrict a file on NTFS to the owning user and SYSTEM, ignoring non-NTFS failures."""
-    if sys.platform != "win32":
-        return
-    windll_factory: Callable[..., Any] | None = getattr(ctypes, "WinDLL", None)
-    if windll_factory is None:
-        return
-    with suppress(OSError, AttributeError):
-        advapi32 = windll_factory("advapi32", use_last_error=True)
-        kernel32 = windll_factory("kernel32", use_last_error=True)
-        sddl_revision_1 = 1
-        se_file_object = 1
-        dacl_security_information = 0x00000004
-        protected_dacl_security_information = 0x80000000
-        sd = ctypes.c_void_p()
-        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            ctypes.c_wchar_p("D:P(A;;FA;;;OW)(A;;FA;;;SY)"),
-            ctypes.c_uint32(sddl_revision_1),
-            ctypes.byref(sd),
-            None,
-        ):
-            return
-        try:
-            dacl_present = ctypes.c_int()
-            dacl = ctypes.c_void_p()
-            dacl_defaulted = ctypes.c_int()
-            if not advapi32.GetSecurityDescriptorDacl(
-                sd,
-                ctypes.byref(dacl_present),
-                ctypes.byref(dacl),
-                ctypes.byref(dacl_defaulted),
-            ):
-                return
-            advapi32.SetNamedSecurityInfoW(
-                ctypes.c_wchar_p(str(path)),
-                ctypes.c_uint32(se_file_object),
-                ctypes.c_uint32(dacl_security_information | protected_dacl_security_information),
-                None,
-                None,
-                dacl,
-                None,
-            )
-        finally:
-            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-            kernel32.LocalFree.restype = ctypes.c_void_p
-            kernel32.LocalFree(sd)
-
-
-def _windows_launcher_script(
-    command: list[str],
-    log_path: Path,
-    environment: Mapping[str, str],
-) -> str:
-    """Render a safe Windows `.cmd` launcher that applies non-secret env vars and logs output."""
-    lines = [
-        "@echo off",
-        "setlocal EnableExtensions DisableDelayedExpansion",
-        "chcp 65001 >nul 2>&1",
-    ]
-    for name, value in environment.items():
-        lines.append(f'set "{name}={_cmd_escape_value(value)}"')
-    quoted_command = " ".join(_cmd_quote_arg(arg) for arg in command)
-    quoted_log = _cmd_quote_path(str(log_path))
-    lines.append(f"{quoted_command} >> {quoted_log} 2>&1")
-    return "\r\n".join(lines) + "\r\n"
-
-
-def _windows_task_xml(launcher_path: Path, working_directory: Path) -> bytes:
-    """Build a UTF-16LE Task Scheduler 1.2 XML definition for the background listener."""
-    launcher_text = str(launcher_path)
+def _windows_task_xml(command: list[str], working_directory: Path) -> bytes:
+    """Build a UTF-16LE Task Scheduler 1.2 XML definition that runs Filo directly."""
+    _validate_command(command)
+    executable = command[0]
     working_text = str(working_directory)
-    for value in (launcher_text, working_text):
+    for value in (executable, working_text):
         if any(character in value for character in '"\0\r\n'):
             raise TelegramServiceError(
                 "Windows service paths cannot contain double quotes or control characters."
             )
+    arguments = list(command[1:])
+    if BACKGROUND_LOG_FLAG not in arguments:
+        arguments.append(BACKGROUND_LOG_FLAG)
 
     ET.register_namespace("", _TASK_XML_NS)
 
@@ -546,40 +519,14 @@ def _windows_task_xml(launcher_path: Path, working_directory: Path) -> bytes:
 
     actions = elem(task, "Actions", Context="Author")
     exec_action = elem(actions, "Exec")
-    elem(exec_action, "Command", "cmd.exe")
-    elem(exec_action, "Arguments", f'/d /c ""{launcher_text}""')
+    elem(exec_action, "Command", executable)
+    elem(exec_action, "Arguments", subprocess.list2cmdline(arguments))
     elem(exec_action, "WorkingDirectory", working_text)
 
     ET.indent(task, space="  ")
     xml_body = ET.tostring(task, encoding="unicode").replace("\n", "\r\n")
     document = f'<?xml version="1.0" encoding="UTF-16"?>\r\n{xml_body}\r\n'
     return codecs.BOM_UTF16_LE + document.encode("utf-16-le")
-
-
-def _cmd_escape_value(value: str) -> str:
-    if any(character in value for character in '"\0\r\n'):
-        raise TelegramServiceError(
-            "Windows service environment values cannot contain double quotes or control characters."
-        )
-    return value.replace("%", "%%")
-
-
-def _cmd_quote_path(value: str) -> str:
-    if any(character in value for character in '"\0\r\n'):
-        raise TelegramServiceError(
-            "Windows service paths cannot contain double quotes or control characters."
-        )
-    escaped = value.replace("%", "%%")
-    return f'"{escaped}"'
-
-
-def _cmd_quote_arg(value: str) -> str:
-    if any(character in value for character in '"\0\r\n'):
-        raise TelegramServiceError(
-            "Windows service command arguments cannot contain double quotes or control characters."
-        )
-    escaped = re.sub(r"(\\+)$", r"\1\1", value).replace("%", "%%")
-    return f'"{escaped}"'
 
 
 def _systemd_command(arguments: list[str]) -> str:
@@ -605,6 +552,19 @@ def _is_secret_env_name(name: str) -> bool:
     return upper == "API_KEY" or upper.endswith("_API_KEY") or upper.endswith("_PRIVATE_KEY")
 
 
+def _has_url_credentials_or_query(value: str) -> bool:
+    if "://" in value:
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return bool(_URL_CREDENTIALS_RE.search(value)) or "?" in value
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return True
+        if parsed.query:
+            return True
+    return bool(_URL_CREDENTIALS_RE.search(value) or _QUERY_SECRET_RE.search(value))
+
+
 def _validated_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
     """Keep only non-empty, single-line, non-secret settings safe to write into a service file."""
     if not environment:
@@ -621,12 +581,19 @@ def _validated_environment(environment: Mapping[str, str] | None) -> dict[str, s
             raise TelegramServiceError(
                 "Secrets cannot be written into background service definitions."
             )
+        if value and _has_url_credentials_or_query(value):
+            raise TelegramServiceError(
+                "URL credentials and query parameters cannot be written into background "
+                "service definitions."
+            )
     return {name: value for name, value in environment.items() if value}
 
 
 def _validate_command(arguments: list[str]) -> None:
-    if not arguments or any(
-        any(character in value for character in "\0\r\n") for value in arguments
+    if (
+        not arguments
+        or not arguments[0].strip()
+        or any(any(character in value for character in "\0\r\n") for value in arguments)
     ):
         raise TelegramServiceError(
             "Service command arguments cannot be empty or contain control characters."

@@ -862,3 +862,98 @@ def test_ephemeral_failures_leave_no_trace_on_disk_or_in_the_log(
     assert "Model error (transient)" in log
     assert "private message" not in log
     assert session.failed_text == USER_TEXT
+
+
+def test_infer_provider_ignores_non_alias_colon_tags_in_exception_model_name() -> None:
+    err = ModelAuthenticationError("qwen3:8b", PRIVATE_CANARY)
+    without_model = classify(err, NOW)
+    assert "Qwen3" not in without_model.message
+    assert PRIVATE_CANARY not in without_model.notice()
+
+    with_ollama = classify(err, NOW, model="ollama:qwen3:8b")
+    assert with_ollama.kind is FailureKind.LOGIN
+    assert "Ollama" in with_ollama.message
+    assert "Qwen3" not in with_ollama.message
+
+    openrouter_err = ModelAuthenticationError("deepseek/deepseek-chat:free", PRIVATE_CANARY)
+    with_openrouter = classify(openrouter_err, NOW, model="openrouter:deepseek/deepseek-chat:free")
+    assert with_openrouter.kind is FailureKind.LOGIN
+    assert "OpenRouter API key" in with_openrouter.message
+    assert "ChatGPT" not in with_openrouter.message
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {
+            "error": {
+                "code": "unsupported_country_region_territory",
+                "message": f"Country not supported ({PRIVATE_CANARY})",
+            }
+        },
+        None,
+    ],
+)
+def test_categorized_403_json_or_empty_body_without_auth_code_is_not_login(
+    body: dict[str, Any] | None,
+) -> None:
+    error = ModelHTTPError.for_category(
+        ModelAuthenticationError,
+        status_code=403,
+        model_name="gpt-5",
+        body=body,
+    )
+    failure = classify(error, NOW, model="openai:gpt-5")
+
+    assert failure.kind is FailureKind.TRANSIENT
+    assert "refused" in failure.message
+    assert "/retry" in failure.notice()
+    assert PRIVATE_CANARY not in failure.notice()
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    "reset_payload",
+    [
+        {"resets_at": NOW.timestamp() + 600},
+        {"resets_in_seconds": 600},
+    ],
+)
+def test_non_codex_quota_error_with_reset_time_never_mentions_chatgpt(
+    locale: str, reset_payload: dict[str, float]
+) -> None:
+    error = ModelHTTPError.for_category(
+        ModelQuotaExceededError,
+        status_code=429,
+        model_name="claude-fable-5-1",
+        body={"error": {"type": "quota_exceeded", "message": PRIVATE_CANARY, **reset_payload}},
+    )
+    failure = classify(error, NOW, model="anthropic:claude-fable-5-1", locale=locale)
+
+    assert failure.kind is FailureKind.USAGE_LIMIT
+    assert "Anthropic" in failure.message
+    assert "ChatGPT" not in failure.message
+    assert PRIVATE_CANARY not in failure.notice()
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+def test_deepseek_provider_label_uses_canonical_casing(locale: str) -> None:
+    auth_fail = classify(
+        _http(401, {"error": {"message": PRIVATE_CANARY}}),
+        NOW,
+        model="deepseek:deepseek-chat",
+        locale=locale,
+    )
+    quota_fail = classify(
+        _http(402, {"error": {"message": PRIVATE_CANARY}}),
+        NOW,
+        model="deepseek:deepseek-chat",
+        locale=locale,
+    )
+
+    assert auth_fail.kind is FailureKind.LOGIN
+    assert "DeepSeek" in auth_fail.message
+    assert "Deepseek" not in auth_fail.message
+    assert quota_fail.kind is FailureKind.USAGE_LIMIT
+    assert "DeepSeek" in quota_fail.message
+    assert "Deepseek" not in quota_fail.message

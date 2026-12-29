@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import math
 import re
+import threading
 from collections.abc import AsyncIterable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Any, cast
+from urllib.parse import urlsplit
 
 import genai_prices
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -46,6 +49,7 @@ from pydantic_ai.exceptions import (
 from pydantic_ai.messages import (
     CachePoint,
     InstructionPart,
+    RetryFeedbackPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
@@ -70,6 +74,7 @@ from filo.memory import (
     InterventionRecord,
     InterventionState,
     MemoryItem,
+    MemoryKind,
     MemoryMode,
     MemoryStore,
     SessionEndReason,
@@ -80,6 +85,7 @@ from filo.memory import (
     time_expression_problem,
     valid_intervention_transition,
 )
+from filo.memory import _tokens as _memory_tokens
 from filo.protocol import ProtocolPack
 from filo.recap import MAX_RECAP_WEEKS, build_recap
 
@@ -91,7 +97,23 @@ MIN_CONTEXT_CHARS = 1_000
 RETRIEVAL_QUERY_PRIOR_TURNS = 2
 RETRIEVAL_QUERY_MAX_CHARS = 2_000
 CONSOLIDATION_CHUNK_CHARS = 20_000
+CONSOLIDATION_OVERHEAD_TOKENS = 8_000
 CONSOLIDATION_MAX_CHUNKS = 8
+_COST_ESTIMATE_SKIP_PROVIDERS = frozenset(
+    {"test", "function", "local", "ollama", "openai-codex", "codex"}
+)
+_COST_ESTIMATE_SKIP_PREFIXES = ("local:", "ollama:", "codex:", "openai-codex:")
+_CLOUD_PROVIDER_HOSTS: dict[str, frozenset[str]] = {
+    "openai": frozenset({"api.openai.com"}),
+    "openai-chat": frozenset({"api.openai.com"}),
+    "openai-responses": frozenset({"api.openai.com"}),
+    "anthropic": frozenset({"api.anthropic.com"}),
+    "google": frozenset({"generativelanguage.googleapis.com", "aiplatform.googleapis.com"}),
+    "google-gla": frozenset({"generativelanguage.googleapis.com"}),
+    "google-vertex": frozenset({"aiplatform.googleapis.com"}),
+    "openrouter": frozenset({"openrouter.ai"}),
+    "deepseek": frozenset({"api.deepseek.com"}),
+}
 MAX_LOOKUP_CHARS = 6_000
 MAX_BROAD_LOOKUP_CHARS = 10_000
 MAX_REPLY_CHARS = 4_000
@@ -666,10 +688,16 @@ class ChatSession:
         memory_mode: MemoryMode = MemoryMode.STANDARD,
         deletion_epoch: Callable[[], int] | None = None,
         defer_consolidation: bool = False,
+        configured_model: str | None = None,
     ) -> None:
         if locale not in protocol.locales:
             raise ValueError(f"Locale not supported by protocol: {locale}")
         self.model = model
+        self.configured_model: str | None = (
+            configured_model.strip()
+            if isinstance(configured_model, str) and configured_model.strip()
+            else None
+        )
         self.protocol = protocol
         self.memory = memory
         self.locale = locale
@@ -693,11 +721,13 @@ class ChatSession:
         # A session whose first turn needed less case data keeps that limit, so later turns
         # fit too instead of rolling over every time.
         self._context_limit: tuple[str, int] | None = None
+        self._pending_consolidation_lock = threading.Lock()
         self._pending_consolidation_ids: list[str] = []
 
     @property
     def pending_consolidation_ids(self) -> tuple[str, ...]:
-        return tuple(self._pending_consolidation_ids)
+        with self._pending_consolidation_lock:
+            return tuple(self._pending_consolidation_ids)
 
     @property
     def failed_text(self) -> str | None:
@@ -793,8 +823,10 @@ class ChatSession:
         on_commit: Callable[[ChatTurn], None] | None,
         cancellation_token: CancellationToken | None,
     ) -> ChatTurn:
-        session = await self._current_session_async(now)
-        prepared = await self._prepare_turn_async(session, text, now, on_event)
+        session = await self._current_session_async(now, cancellation_token=cancellation_token)
+        prepared = await self._prepare_turn_async(
+            session, text, now, on_event, cancellation_token=cancellation_token
+        )
         result = await prepared.agent.run(
             text,
             deps=prepared.deps,
@@ -814,13 +846,24 @@ class ChatSession:
         else:
             self._consolidate(session, now, end_reason=SessionEndReason.CONTEXT_LIMIT)
 
-    async def _rollover_async(self, session: SessionRecord, now: datetime | None) -> None:
+    async def _rollover_async(
+        self,
+        session: SessionRecord,
+        now: datetime | None,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> None:
         if self.defer_consolidation:
             self._close_for_deferred_consolidation(
                 session, now, end_reason=SessionEndReason.CONTEXT_LIMIT
             )
         else:
-            await self._consolidate_async(session, now, end_reason=SessionEndReason.CONTEXT_LIMIT)
+            await self._consolidate_async(
+                session,
+                now,
+                end_reason=SessionEndReason.CONTEXT_LIMIT,
+                cancellation_token=cancellation_token,
+            )
 
     def _prepare_turn(
         self,
@@ -889,6 +932,8 @@ class ChatSession:
         text: str,
         now: datetime | None,
         on_event: Callable[[TurnStreamEvent], None] | None,
+        *,
+        cancellation_token: CancellationToken | None = None,
     ) -> _PreparedTurn:
         first_turn = not self.memory.session_messages(session.id, turn_limit=1)
         context = self.memory.retrieve_case_context(
@@ -913,7 +958,7 @@ class ChatSession:
                 context, rendered_instructions, history, text, session.id
             )
         elif estimated_tokens > self.input_token_budget:
-            await self._rollover_async(session, now)
+            await self._rollover_async(session, now, cancellation_token=cancellation_token)
             session = self.memory.start_session(now)
             context = self.memory.retrieve_case_context(
                 text,
@@ -1123,54 +1168,18 @@ class ChatSession:
             archive is kept until the user deletes it locally. Correct a recorded claim with
             correct_claim instead.
             """
-            if not _quote_in_text(request_quote, ctx.deps.user_text):
-                raise ModelRetry("The forget request must be an exact current-message quote.")
-            if not quote_keeps_clause_polarity(request_quote, ctx.deps.user_text):
-                raise ModelRetry(
-                    "The request quotes across the negation that qualified it; a refusal to "
-                    "forget is not a request."
-                )
-            quotes = list(content_quotes or [])
-            for quote in quotes:
-                if len(re.findall(r"\w+", quote)) < MIN_FORGET_QUOTE_WORDS:
-                    raise ModelRetry(
-                        f"Quote at least {MIN_FORGET_QUOTE_WORDS} words of what the user said."
-                    )
-                if not ctx.deps.memory.has_user_quote(quote):
-                    raise ModelRetry(
-                        "Each content quote must be exact wording from an earlier user message. "
-                        "Retrieve case context to find it."
-                    )
-            rids = list(dict.fromkeys(round_ids or []))
-            invalid_rids = [rid for rid in rids if rid not in ctx.deps.available_excerpt_ids]
-            if invalid_rids:
-                raise ModelRetry(
-                    "Each round_id must come from relevant_excerpts in available case context. "
-                    "Retrieve case context first."
-                )
-            terms = list(
-                dict.fromkeys(
-                    normalized for term in (topic_terms or []) if (normalized := _normalized(term))
-                )
+            staged_quotes, staged_round_ids, staged_topic_terms = _check_forget_content(
+                request_quote,
+                content_quotes,
+                round_ids,
+                topic_terms,
+                user_text=ctx.deps.user_text,
+                memory=ctx.deps.memory,
+                available_excerpt_ids=ctx.deps.available_excerpt_ids,
+                existing_quotes=ctx.deps.actions.forget_quotes,
+                existing_round_ids=ctx.deps.actions.forget_round_ids,
+                existing_topic_terms=ctx.deps.actions.forget_topic_terms,
             )
-            for term in terms:
-                if len(term) < 2 or not re.findall(r"\w+", term):
-                    raise ModelRetry("Each topic_term must name a concrete word or phrase.")
-                if not (
-                    _quote_in_text(term, ctx.deps.user_text) or ctx.deps.memory.has_user_quote(term)
-                ):
-                    raise ModelRetry(
-                        "Each topic_term must come from this request or an earlier user message."
-                    )
-            staged_quotes = list(dict.fromkeys([*ctx.deps.actions.forget_quotes, *quotes]))
-            if len(staged_quotes) > MAX_FORGET_QUOTES:
-                raise ModelRetry(f"Forget at most {MAX_FORGET_QUOTES} quotes in one turn.")
-            staged_round_ids = list(dict.fromkeys([*ctx.deps.actions.forget_round_ids, *rids]))
-            staged_topic_terms = list(dict.fromkeys([*ctx.deps.actions.forget_topic_terms, *terms]))
-            if not staged_quotes and not staged_round_ids and not staged_topic_terms:
-                raise ModelRetry(
-                    "Provide at least one content_quote, round_id, or topic_term to forget."
-                )
             ctx.deps.actions.forget_quotes = staged_quotes
             ctx.deps.actions.forget_round_ids = staged_round_ids
             ctx.deps.actions.forget_topic_terms = staged_topic_terms
@@ -1233,7 +1242,7 @@ class ChatSession:
         tool_trace = _format_tool_trace(run_messages)
         usage: RunUsage = result.usage
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd = (
-            _usage_metrics(usage, self.model)
+            _usage_metrics(usage, self.model, configured_model=self.configured_model)
         )
         estimated_tokens = _estimate_context_tokens(
             prepared.rendered_instructions,
@@ -1266,12 +1275,13 @@ class ChatSession:
                     "memory_mode": self.memory_mode.value,
                 },
             )
-            if self.memory_mode is MemoryMode.STANDARD:
-                self._commit_actions(actions, evidence_id, text, now)
+            forgotten_claim_ids: set[str] = set()
             if actions.forget_request_quote and (
                 actions.forget_quotes or actions.forget_round_ids or actions.forget_topic_terms
             ):
-                self.memory.forget_content(
+                # Run forget_content before committing new turn actions so a plain forget never
+                # immediately archives unrelated brand-new claims created in the same turn.
+                forget_result = self.memory.forget_content(
                     actions.forget_quotes,
                     actions.forget_request_quote,
                     evidence_id,
@@ -1280,6 +1290,15 @@ class ChatSession:
                     keep_request_round=actions.forget_keeps_request,
                     round_ids=actions.forget_round_ids or None,
                     topic_terms=actions.forget_topic_terms or None,
+                )
+                forgotten_claim_ids = set(cast(list[str], forget_result.get("claims", [])))
+            if self.memory_mode is MemoryMode.STANDARD:
+                self._commit_actions(
+                    actions,
+                    evidence_id,
+                    text,
+                    now,
+                    forgotten_claim_ids=forgotten_claim_ids,
                 )
             turn = ChatTurn(
                 output.reply,
@@ -1543,20 +1562,55 @@ class ChatSession:
         evidence_id: int,
         user_text: str,
         now: datetime | None,
+        *,
+        forgotten_claim_ids: set[str] | None = None,
     ) -> None:
+        forgotten = forgotten_claim_ids or set()
         app = self.memory.load_app_state()
+        replacement_reports: list[UserReport] = []
+        archived_by_id = (
+            {item.id: item for item in self.memory.list_claims(include_inactive=True)}
+            if forgotten
+            else {}
+        )
         for correction in actions.corrections:
+            if correction.memory_id in forgotten:
+                archived = archived_by_id.get(correction.memory_id)
+                if archived is not None and correction.replacement_quote:
+                    kind = (
+                        MemoryKind.PREFERENCE
+                        if archived.kind is MemoryKind.PREFERENCE
+                        else MemoryKind.PATTERN
+                    )
+                    replacement_reports.append(
+                        UserReport(
+                            kind=kind,
+                            content=correction.replacement_quote,
+                            evidence_quote=correction.replacement_quote,
+                        )
+                    )
+                if app.pending_hypothesis_id == correction.memory_id:
+                    app.pending_hypothesis_id = None
+                continue
             self.memory.correct_claim(correction, evidence_id, user_text, now)
             if app.pending_hypothesis_id == correction.memory_id:
                 app.pending_hypothesis_id = None
         reports = [
-            item
+            item.model_copy(update={"merge_into_id": None})
+            if item.merge_into_id in forgotten
+            else item
             for item in actions.user_reports
             if all(
                 item.evidence_quote.casefold() != correction.correction_quote.casefold()
                 for correction in actions.corrections
             )
         ]
+        for replacement in replacement_reports:
+            if all(
+                existing.evidence_quote.casefold() != replacement.evidence_quote.casefold()
+                for existing in reports
+            ):
+                reports.append(replacement)
         self.memory.add_user_reports(reports, evidence_id, user_text, now)
         if actions.hypothesis:
             hypothesis = actions.hypothesis
@@ -1571,9 +1625,12 @@ class ChatSession:
                 now=now,
             )
             app.pending_hypothesis_id = created.id
-        if actions.hypothesis_reviews:
-            self.memory.review_hypotheses(actions.hypothesis_reviews, evidence_id, user_text, now)
-            if app.pending_hypothesis_id in {item.memory_id for item in actions.hypothesis_reviews}:
+        active_reviews = [
+            review for review in actions.hypothesis_reviews if review.memory_id not in forgotten
+        ]
+        if active_reviews:
+            self.memory.review_hypotheses(active_reviews, evidence_id, user_text, now)
+            if app.pending_hypothesis_id in {item.memory_id for item in active_reviews}:
                 app.pending_hypothesis_id = None
         focus = actions.focus
         if actions.focus_mode is FocusMode.PROPOSE:
@@ -1797,6 +1854,25 @@ class ChatSession:
             return None
         return self._consolidate(session, now, end_reason=SessionEndReason.EXPLICIT)
 
+    async def end_async(
+        self,
+        *,
+        now: datetime | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> SessionRecord | None:
+        if cancellation_token is not None and cancellation_token.cancelled:
+            raise RunCancelled("Run cancelled before starting.")
+        self.discard_failed()
+        session = self.memory.active_session()
+        if session is None:
+            return None
+        return await self._consolidate_async(
+            session,
+            now,
+            end_reason=SessionEndReason.EXPLICIT,
+            cancellation_token=cancellation_token,
+        )
+
     def consolidate_expired_if_idle(self, *, now: datetime | None = None) -> bool:
         """Close and consolidate an expired active session while the user is idle."""
         session = self.memory.active_session()
@@ -1813,8 +1889,9 @@ class ChatSession:
         self, session_id: str, *, now: datetime | None = None
     ) -> SessionRecord | None:
         """Consolidate a session by ID, safe to call in a background worker after rollover."""
-        if session_id in self._pending_consolidation_ids:
-            self._pending_consolidation_ids.remove(session_id)
+        with self._pending_consolidation_lock:
+            if session_id in self._pending_consolidation_ids:
+                self._pending_consolidation_ids.remove(session_id)
         session = next(
             (item for item in self.memory.list_sessions() if item.id == session_id),
             None,
@@ -1831,6 +1908,41 @@ class ChatSession:
         )
         return self._consolidate(session, closed_at, end_reason=end_reason)
 
+    async def consolidate_session_by_id_async(
+        self,
+        session_id: str,
+        *,
+        now: datetime | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> bool:
+        """Consolidate a session by ID on the caller's event loop."""
+        if cancellation_token is not None and cancellation_token.cancelled:
+            raise RunCancelled("Run cancelled before starting.")
+        with self._pending_consolidation_lock:
+            if session_id in self._pending_consolidation_ids:
+                self._pending_consolidation_ids.remove(session_id)
+        session = next(
+            (item for item in self.memory.list_sessions() if item.id == session_id),
+            None,
+        )
+        if session is None:
+            return False
+        if session.summary or self.memory.reflection_withheld(session.id):
+            return False
+        end_reason = session.end_reason or SessionEndReason.INACTIVITY
+        closed_at = (
+            now
+            or (datetime.fromisoformat(session.ended_at) if session.ended_at else None)
+            or datetime.fromisoformat(session.last_activity_at)
+        )
+        await self._consolidate_async(
+            session,
+            closed_at,
+            end_reason=end_reason,
+            cancellation_token=cancellation_token,
+        )
+        return True
+
     def _close_for_deferred_consolidation(
         self,
         session: SessionRecord,
@@ -1842,11 +1954,10 @@ class ChatSession:
             if self.memory_mode is MemoryMode.STANDARD:
                 self._expire_proposed_focus(now)
             closed = self.memory.close_session(session, end_reason=end_reason, now=now)
-        if (
-            self.memory_mode is MemoryMode.STANDARD
-            and closed.id not in self._pending_consolidation_ids
-        ):
-            self._pending_consolidation_ids.append(closed.id)
+        if self.memory_mode is MemoryMode.STANDARD:
+            with self._pending_consolidation_lock:
+                if closed.id not in self._pending_consolidation_ids:
+                    self._pending_consolidation_ids.append(closed.id)
         return closed
 
     def _current_session(self, now: datetime | None) -> SessionRecord:
@@ -1864,7 +1975,12 @@ class ChatSession:
             return self.memory.start_session(now)
         return session
 
-    async def _current_session_async(self, now: datetime | None) -> SessionRecord:
+    async def _current_session_async(
+        self,
+        now: datetime | None,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> SessionRecord:
         session = self.memory.active_session()
         if session is None:
             return self.memory.start_session(now)
@@ -1876,15 +1992,23 @@ class ChatSession:
                 )
             else:
                 await self._consolidate_async(
-                    session, closed_at, end_reason=SessionEndReason.INACTIVITY
+                    session,
+                    closed_at,
+                    end_reason=SessionEndReason.INACTIVITY,
+                    cancellation_token=cancellation_token,
                 )
             return self.memory.start_session(now)
         return session
 
     def _consolidation_chunk_chars(self) -> int:
+        # Reserve prompt, formulation, claims, and tool-schema overhead so 16k windows actually
+        # scale down instead of always saturating at CONSOLIDATION_CHUNK_CHARS.
         return min(
             CONSOLIDATION_CHUNK_CHARS,
-            max(4_000, int(self.input_token_budget * 0.45 * 3.2)),
+            max(
+                4_000,
+                int((self.input_token_budget - CONSOLIDATION_OVERHEAD_TOKENS) * 0.45 * 3.2),
+            ),
         )
 
     def _consolidation_instructions(self) -> str:
@@ -2008,15 +2132,27 @@ class ChatSession:
         now: datetime | None,
     ) -> SessionRecord:
         with self.memory.transaction():
-            proposed_focus = (
-                self.memory.load_formulation().proposed_focus if already_closed else None
+            stored = next(
+                (item for item in self.memory.list_sessions() if item.id == session.id),
+                None,
+            )
+            if stored is None:
+                # Session was deleted while consolidation was in flight; do not recreate
+                # formulation rows or revive deleted state.
+                return session
+            existing_formulation = self.memory.load_formulation()
+            proposed_focus = existing_formulation.proposed_focus if already_closed else None
+            review_now = _formulation_review_time(
+                now,
+                session.ended_at,
+                existing_formulation.last_reviewed_at,
             )
             self.memory.save_formulation_links(
                 links,
                 proposed_focus=proposed_focus,
                 merge_existing=True,
                 remove_links=unlinks,
-                now=now,
+                now=review_now,
             )
             return self.memory.close_session(
                 session,
@@ -2047,6 +2183,14 @@ class ChatSession:
         now: datetime | None,
     ) -> SessionRecord:
         with self.memory.transaction():
+            stored = next(
+                (item for item in self.memory.list_sessions() if item.id == session.id),
+                None,
+            )
+            if stored is None:
+                return session
+            if stored.summary:
+                return stored
             if not already_closed:
                 self._expire_proposed_focus(now)
             return self.memory.close_session(
@@ -2156,7 +2300,10 @@ class ChatSession:
         now: datetime | None = None,
         *,
         end_reason: SessionEndReason,
+        cancellation_token: CancellationToken | None = None,
     ) -> SessionRecord:
+        if cancellation_token is not None and cancellation_token.cancelled:
+            raise RunCancelled("Run cancelled before starting.")
         if self.memory_mode is not MemoryMode.STANDARD:
             with self.memory.transaction():
                 return self.memory.close_session(session, end_reason=end_reason, now=now)
@@ -2198,9 +2345,12 @@ class ChatSession:
                             chunk,
                             message_history=chunk_history,
                             usage_limits=CONSOLIDATION_LIMITS,
+                            cancellation_token=cancellation_token,
                             event_stream_handler=_consume_model_events,
                         )
                     ).output
+                except (RunCancelled, asyncio.CancelledError):
+                    raise
                 except Exception as chunk_error:
                     if used_fallback or not _should_fallback_consolidation_output(chunk_error):
                         raise
@@ -2213,10 +2363,13 @@ class ChatSession:
                             chunk,
                             message_history=chunk_history,
                             usage_limits=CONSOLIDATION_LIMITS,
+                            cancellation_token=cancellation_token,
                             event_stream_handler=_consume_model_events,
                         )
                     ).output
                 _merge_reflection_links(reflection, links, unlinks)
+        except (RunCancelled, asyncio.CancelledError):
+            raise
         except Exception as error:
             if getattr(error, "fatal", False):
                 raise
@@ -2437,12 +2590,17 @@ def _real_context_input_tokens(
     return usage.input_tokens if usage.input_tokens > 0 else 0
 
 
-def _usage_metrics(usage: RunUsage, model: str | Model) -> tuple[int, int, int, int, float | None]:
+def _usage_metrics(
+    usage: RunUsage,
+    model: str | Model,
+    *,
+    configured_model: str | None = None,
+) -> tuple[int, int, int, int, float | None]:
     cost_usd: float | None = None
     if (raw_cost := usage.cost) is not None:
         cost_usd = float(raw_cost)
     else:
-        cost_usd = _estimate_cost_usd(usage, model)
+        cost_usd = _estimate_cost_usd(usage, model, configured_model=configured_model)
     return (
         usage.input_tokens,
         usage.output_tokens,
@@ -2452,8 +2610,50 @@ def _usage_metrics(usage: RunUsage, model: str | Model) -> tuple[int, int, int, 
     )
 
 
-def _estimate_cost_usd(usage: RunUsage, model: str | Model) -> float | None:
+def _has_custom_non_cloud_base_url(model: str | Model, provider_id: str | None) -> bool:
+    if isinstance(model, str):
+        return False
+    base_url = getattr(model, "base_url", None) or getattr(
+        getattr(model, "_provider", None), "base_url", None
+    )
+    if not isinstance(base_url, str) or not base_url.strip():
+        return False
+    try:
+        host = (urlsplit(base_url).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return True
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None and (address.is_loopback or address.is_private):
+        return True
+    if provider_id in _CLOUD_PROVIDER_HOSTS:
+        allowed_hosts = _CLOUD_PROVIDER_HOSTS[provider_id]
+        if host in allowed_hosts:
+            return False
+        return not (
+            provider_id in {"google", "google-vertex"}
+            and host.endswith(".aiplatform.googleapis.com")
+        )
+    return False
+
+
+def _estimate_cost_usd(
+    usage: RunUsage,
+    model: str | Model,
+    *,
+    configured_model: str | None = None,
+) -> float | None:
     if usage.input_tokens <= 0 and usage.output_tokens <= 0:
+        return None
+    if isinstance(configured_model, str) and configured_model.strip().lower().startswith(
+        _COST_ESTIMATE_SKIP_PREFIXES
+    ):
         return None
     provider_id: str | None = None
     model_ref: str | None = None
@@ -2465,7 +2665,13 @@ def _estimate_cost_usd(usage: RunUsage, model: str | Model) -> float | None:
     else:
         model_ref = getattr(model, "model_name", None)
         provider_id = getattr(model, "system", None)
-    if not model_ref or model_ref == "test" or provider_id in {"test", "function", "local"}:
+    normalized_provider = provider_id.strip().lower() if isinstance(provider_id, str) else None
+    if (
+        not model_ref
+        or model_ref == "test"
+        or normalized_provider in _COST_ESTIMATE_SKIP_PROVIDERS
+        or _has_custom_non_cloud_base_url(model, normalized_provider)
+    ):
         return None
     price_usage = genai_prices.Usage(
         input_tokens=usage.input_tokens,
@@ -2484,6 +2690,27 @@ def _estimate_cost_usd(usage: RunUsage, model: str | Model) -> float | None:
             return float(calculated.total_price)
         except Exception:
             return None
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _formulation_review_time(
+    now: datetime | None,
+    session_ended_at: str | None,
+    existing_reviewed_at: str | None,
+) -> datetime:
+    candidates: list[datetime] = [datetime.now(UTC)]
+    if now is not None:
+        candidates.append(_as_utc(now))
+    if session_ended_at:
+        with suppress(ValueError):
+            candidates.append(_as_utc(datetime.fromisoformat(session_ended_at)))
+    if existing_reviewed_at:
+        with suppress(ValueError):
+            candidates.append(_as_utc(datetime.fromisoformat(existing_reviewed_at)))
+    return max(candidates)
 
 
 def _compact_retrieve_return(value: object) -> object:
@@ -2612,11 +2839,17 @@ def _persisted_run_messages(
     context_part: UserPromptPart | None = None,
 ) -> list[ModelRequest | ModelResponse]:
     persisted: list[ModelRequest | ModelResponse] = []
+    skip_next_retry = False
     for message in messages:
         if isinstance(message, ModelRequest):
             parts = []
             for part in message.parts:
                 if context_part is not None and part is context_part:
+                    continue
+                if skip_next_retry and (
+                    isinstance(part, RetryFeedbackPart)
+                    or getattr(part, "part_kind", None) == "retry-prompt"
+                ):
                     continue
                 if isinstance(part, ToolReturnPart) and part.tool_name == "load_skill":
                     parts.append(replace(part, content={"loaded": _loaded_skill_id(part.content)}))
@@ -2630,14 +2863,18 @@ def _persisted_run_messages(
                     parts.append(_strip_cache_points(part))
                 else:
                     parts.append(part)
-            persisted.append(replace(message, instructions=None, parts=parts))
+            skip_next_retry = False
+            if parts:
+                persisted.append(replace(message, instructions=None, parts=parts))
         else:
-            persisted.append(
-                replace(
-                    message,
-                    parts=[part for part in message.parts if not isinstance(part, ThinkingPart)],
-                )
-            )
+            kept_parts = [part for part in message.parts if not isinstance(part, ThinkingPart)]
+            if not kept_parts:
+                # Dropping a thinking-only ModelResponse without its retry feedback would persist
+                # adjacent user-role requests that strict chat templates reject.
+                skip_next_retry = True
+                continue
+            skip_next_retry = False
+            persisted.append(replace(message, parts=kept_parts))
     return persisted
 
 
@@ -2855,6 +3092,66 @@ def _check_consent(action: InterventionAction, user_text: str) -> None:
             "Consent quotes across the negation that qualified it. A refusal is not "
             "consent: include what the user was declining."
         )
+
+
+def _check_forget_content(
+    request_quote: str,
+    content_quotes: Sequence[str] | None,
+    round_ids: Sequence[int] | None,
+    topic_terms: Sequence[str] | None,
+    *,
+    user_text: str,
+    memory: MemoryStore,
+    available_excerpt_ids: set[int],
+    existing_quotes: Sequence[str] = (),
+    existing_round_ids: Sequence[int] = (),
+    existing_topic_terms: Sequence[str] = (),
+) -> tuple[list[str], list[int], list[str]]:
+    """Validate forget_content arguments where a rejection can still prompt a model retry."""
+    if not _quote_in_text(request_quote, user_text):
+        raise ModelRetry("The forget request must be an exact current-message quote.")
+    if not quote_keeps_clause_polarity(request_quote, user_text):
+        raise ModelRetry(
+            "The request quotes across the negation that qualified it; a refusal to "
+            "forget is not a request."
+        )
+    quotes = list(content_quotes or [])
+    for quote in quotes:
+        if len(re.findall(r"\w+", quote)) < MIN_FORGET_QUOTE_WORDS:
+            raise ModelRetry(
+                f"Quote at least {MIN_FORGET_QUOTE_WORDS} words of what the user said."
+            )
+        if not memory.has_user_quote(quote):
+            raise ModelRetry(
+                "Each content quote must be exact wording from an earlier user message. "
+                "Retrieve case context to find it."
+            )
+    rids = list(dict.fromkeys(round_ids or []))
+    invalid_rids = [rid for rid in rids if rid not in available_excerpt_ids]
+    if invalid_rids:
+        raise ModelRetry(
+            "Each round_id must come from relevant_excerpts in available case context. "
+            "Retrieve case context first."
+        )
+    terms: list[str] = []
+    for raw_term in topic_terms or []:
+        normalized = _normalized(raw_term)
+        if len(normalized) < 2 or not _memory_tokens(normalized):
+            raise ModelRetry("Each topic_term must name a concrete word or phrase.")
+        if not (_quote_in_text(normalized, user_text) or memory.has_user_quote(normalized)):
+            raise ModelRetry(
+                "Each topic_term must come from this request or an earlier user message."
+            )
+        if normalized not in terms:
+            terms.append(normalized)
+    staged_quotes = list(dict.fromkeys([*existing_quotes, *quotes]))
+    if len(staged_quotes) > MAX_FORGET_QUOTES:
+        raise ModelRetry(f"Forget at most {MAX_FORGET_QUOTES} quotes in one turn.")
+    staged_round_ids = list(dict.fromkeys([*existing_round_ids, *rids]))
+    staged_topic_terms = list(dict.fromkeys([*existing_topic_terms, *terms]))
+    if not staged_quotes and not staged_round_ids and not staged_topic_terms:
+        raise ModelRetry("Provide at least one content_quote, round_id, or topic_term to forget.")
+    return staged_quotes, staged_round_ids, staged_topic_terms
 
 
 def _check_support_choice(choice: SupportChoiceAction, user_text: str) -> None:

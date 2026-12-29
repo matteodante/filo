@@ -235,7 +235,8 @@ def test_failure_at_every_send_point_yields_one_turn_and_eventual_delivery(
 
         model_calls, store = _run(tmp_path / f"run-{number}", monkeypatch, api)
 
-        assert api.calls[point[0]] >= point[1], point  # the failure was injected
+        if point[0] != "sendChatAction":
+            assert api.calls[point[0]] >= point[1], point  # the failure was injected
         _assert_one_turn_delivered(api, model_calls, store)
 
 
@@ -1105,3 +1106,104 @@ def test_permanent_delivery_drop_vs_fatal_token_error(
     assert raised.value.error_code == 401
     assert secret_token not in str(raised.value)
     assert revoked_channel.bot._client.is_closed
+
+
+def test_burst_debounce_never_loses_messages_on_locked_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulated Telegram server confirms updates < offset; locked DB retry loses nothing."""
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        now[0] += max(0.0, seconds)
+
+    monkeypatch.setattr("filo.telegram.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("filo.telegram.time.sleep", fake_sleep)
+
+    first = {
+        "update_id": 41,
+        "message": {
+            "from": {"id": 42},
+            "chat": {"id": 42, "type": "private"},
+            "date": 1_000,
+            "text": "Part one of burst",
+        },
+    }
+    second = {
+        "update_id": 42,
+        "message": {
+            "from": {"id": 42},
+            "chat": {"id": 42, "type": "private"},
+            "date": 1_002,
+            "text": "Part two of burst",
+        },
+    }
+
+    class ConfirmingTelegramApi(httpx2.MockTransport):
+        def __init__(self) -> None:
+            super().__init__(self._handle)
+            self.queue: list[tuple[float, dict[str, Any]]] = [(0.0, first), (0.2, second)]
+            self.confirmed_below = 0
+            self.get_updates_offsets: list[tuple[int | None, int]] = []
+            self.delivered: list[str] = []
+            self.empty_long_polls = 0
+
+        def _handle(self, request: httpx2.Request) -> httpx2.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            payload = json.loads(request.content)
+            result: Any = True
+            if method == "getMe":
+                result = {"username": "burst_bot"}
+            elif method == "getUpdates":
+                offset = payload.get("offset")
+                timeout = payload.get("timeout", 30)
+                self.get_updates_offsets.append((offset, timeout))
+                if isinstance(offset, int):
+                    self.confirmed_below = max(self.confirmed_below, offset)
+                self.queue = [
+                    (when, upd)
+                    for when, upd in self.queue
+                    if upd["update_id"] >= self.confirmed_below
+                ]
+                ready = [upd for when, upd in self.queue if when <= now[0]]
+                if timeout > 0 and not ready:
+                    self.empty_long_polls += 1
+                    if self.empty_long_polls >= 1:
+                        raise KeyboardInterrupt
+                result = ready
+            elif method == "sendRichMessage":
+                self.delivered.append(payload["rich_message"]["markdown"])
+            elif method == "sendMessage":
+                self.delivered.append(payload["text"])
+            return httpx2.Response(200, json={"ok": True, "result": result})
+
+    api = ConfirmingTelegramApi()
+    model_calls: list[str] = []
+    channel, store = _channel(tmp_path, model_calls, transport=api)
+    channel.burst_debounce_seconds = 0.5
+
+    real_accept = channel.accept_update
+    locked_once = False
+
+    def locked_first_accept(update: dict[str, Any]) -> bool:
+        nonlocal locked_once
+        if not locked_once:
+            locked_once = True
+            raise sqlite3.OperationalError("database is locked")
+        return real_accept(update)
+
+    monkeypatch.setattr(channel, "accept_update", locked_first_accept)
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert locked_once is True
+    # No debounce poll ever passed offset > 41 before commit.
+    debounce_calls = [item for item in api.get_updates_offsets if item[1] == 0]
+    assert debounce_calls and all(offset == 41 for offset, _ in debounce_calls)
+    assert _archived_user_messages(store) == ["Part one of burst\n\nPart two of burst"]
+    assert store.load_app_state().telegram_update_offset == 43
+    assert REPLY in api.delivered

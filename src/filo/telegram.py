@@ -21,7 +21,7 @@ from typing import Any, TypeGuard
 import httpx2
 
 from filo.chat import ChatSession, ChatTurn, TurnStreamEvent, TurnStreamKind, crisis_resources
-from filo.failures import classify
+from filo.failures import _PROVIDER_ALIASES, classify
 from filo.memory import MemoryMode, MemoryStore, TelegramDelivery
 from filo.recap import DEFAULT_RECAP_WEEKS, build_recap, render_recap
 from filo.wellbeing import wellbeing_command, wellbeing_offer
@@ -40,6 +40,7 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
 DEFAULT_POOL_LIMITS = httpx2.Limits(max_connections=10, max_keepalive_connections=5)
 BURST_DEBOUNCE_SECONDS = 2.0
+BURST_POLL_INTERVAL_SECONDS = 0.2
 BURST_MAX_MESSAGES = 5
 BURST_MAX_GAP_SECONDS = 5
 TOOL_TRACE_LIMIT = 800
@@ -55,12 +56,25 @@ urlopen: httpx2.BaseTransport | None = None
 _BARE_HTML_ATTR = r"[A-Za-z_:][A-Za-z0-9_.:-]*"
 _KV_HTML_ATTR = r"""[A-Za-z_:][A-Za-z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
 _ANY_HTML_ATTR = r"""[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?"""
+_BOOL_HTML_ATTR = (
+    r"(?:allowfullscreen|alpha|async|autofocus|autoplay|checked|compact|contenteditable|"
+    r"controls|crossorigin|declare|default|defer|disabled|download|draggable|"
+    r"formnovalidate|hidden|inert|ismap|itemscope|loop|multiple|muted|nohref|nomodule|"
+    r"noresize|noshade|novalidate|nowrap|open|playsinline|popover|readonly|required|"
+    r"reversed|scoped|seamless|selected|shadowrootclonable|shadowrootdelegatesfocus|"
+    r"shadowrootserializable|sortable|spellcheck|translate|truespeed|typemustmatch|"
+    r"data-[A-Za-z0-9_-]+)"
+)
 _HTML_TAG_RE = re.compile(
-    rf"(?:<!--"
+    rf"(?:<!(?:--|[A-Za-z\[])"
+    rf"|<\?[A-Za-z]"
     rf"|</[A-Za-z][A-Za-z0-9-]*\s*>"
     rf"|<[A-Za-z][A-Za-z0-9-]*\s*/?>"
-    rf"|<[A-Za-z][A-Za-z0-9-]*(?:\s+{_BARE_HTML_ATTR})*\s+{_KV_HTML_ATTR}(?:\s+{_ANY_HTML_ATTR})*\s*/?>"
-    rf"|<[A-Za-z][A-Za-z0-9-]*(?:\s+{_ANY_HTML_ATTR})+\s*/>)"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:[\s/]+{_BARE_HTML_ATTR})*[\s/]+{_KV_HTML_ATTR}"
+    rf"(?:[\s/]+{_ANY_HTML_ATTR})*\s*/?>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:[\s/]+{_BOOL_HTML_ATTR})+\s*/?>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:[\s/]+{_ANY_HTML_ATTR})+\s*/>)",
+    re.IGNORECASE,
 )
 
 
@@ -100,7 +114,6 @@ class TelegramBot:
         self._token = token
         self._base_url = f"{API_ROOT}/bot{token}"
         self._transport = transport
-        self._supports_can_stop = True
         effective_transport = transport if transport is not None else urlopen
         self._client = httpx2.Client(
             headers={
@@ -198,25 +211,15 @@ class TelegramBot:
             {"chat_id": chat_id, "draft_id": draft_id, "text": text},
         )
 
-    def send_rich_message_draft(
-        self, chat_id: int, draft_id: int, text: str, *, can_stop: bool = True
-    ) -> None:
-        use_can_stop = can_stop and self._supports_can_stop
-        payload: dict[str, Any] = {
-            "chat_id": chat_id,
-            "draft_id": draft_id,
-            "rich_message": {"markdown": text},
-        }
-        if use_can_stop:
-            payload["can_stop"] = True
-        try:
-            self._call("sendRichMessageDraft", payload)
-        except TelegramError as error:
-            if not use_can_stop or error.error_code != 400:
-                raise
-            payload.pop("can_stop", None)
-            self._call("sendRichMessageDraft", payload)
-            self._supports_can_stop = False
+    def send_rich_message_draft(self, chat_id: int, draft_id: int, text: str) -> None:
+        self._call(
+            "sendRichMessageDraft",
+            {
+                "chat_id": chat_id,
+                "draft_id": draft_id,
+                "rich_message": {"markdown": text},
+            },
+        )
 
     def send_rich_message(self, chat_id: int, text: str) -> None:
         self._call(
@@ -501,25 +504,43 @@ class TelegramChannel:
             return first_update
         if self.config_store.load_app_state().telegram_consent_version != CONSENT_VERSION:
             return first_update
-        last_update_id, first_text, last_date, first_user_id, first_chat_id = first
+        first_update_id, first_text, last_date, first_user_id, first_chat_id = first
+        last_update_id = first_update_id
         texts = [first_text]
         combined_length = len(first_text)
-        deadline = time.monotonic() + max(0.0, self.burst_debounce_seconds)
+        debounce = max(0.0, self.burst_debounce_seconds)
+        deadline = time.monotonic() + debounce
         while len(texts) < BURST_MAX_MESSAGES:
             if not pending:
-                if self.burst_debounce_seconds <= 0 or time.monotonic() >= deadline:
+                if debounce <= 0:
                     break
-                self._check_configuration()
-                try:
-                    more = self.bot.get_updates(last_update_id + 1, timeout=1)
-                except TelegramError as error:
-                    if error.fatal:
-                        raise
-                    print(f"Telegram burst debounce error: {error}")
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(BURST_POLL_INTERVAL_SECONDS, remaining))
+                    self._check_configuration()
+                    try:
+                        # Keep offset at first_update_id so Telegram never confirms uncommitted
+                        # updates if accept_update fails, config reloads, or the process stops.
+                        more = self.bot.get_updates(first_update_id, timeout=0)
+                    except TelegramError as error:
+                        if error.fatal:
+                            raise
+                        print(f"Telegram burst debounce error: {error}")
+                        more = None
+                    if more is None:
+                        break
+                    fresh = [
+                        item
+                        for item in more
+                        if _is_int(uid := item.get("update_id")) and uid > last_update_id
+                    ]
+                    if fresh:
+                        pending.extend(fresh)
+                        break
+                if not pending:
                     break
-                if not more:
-                    break
-                pending.extend(more)
             candidate = self._burst_candidate(pending[0])
             if candidate is None:
                 break
@@ -894,6 +915,9 @@ class TelegramChannel:
         return True, not self._ephemeral
 
     def _model_name(self) -> str | None:
+        configured = getattr(self.session, "configured_model", None)
+        if isinstance(configured, str) and configured.strip():
+            return configured.strip()
         model = getattr(self.session, "model", None)
         if isinstance(model, str) and model.strip():
             return model.strip()
@@ -914,10 +938,12 @@ class TelegramChannel:
                     and (not isinstance(name, str) or state_model == f"local:{name}")
                 ):
                     return state_model
-                if isinstance(name, str) and ":" in name:
-                    return name
-                if isinstance(system, str) and system and isinstance(name, str) and name:
-                    return f"{system}:{name}"
+                if isinstance(name, str) and name:
+                    prefix, sep, _rest = name.partition(":")
+                    if sep and prefix.strip().lower() in _PROVIDER_ALIASES:
+                        return name
+                    if isinstance(system, str) and system:
+                        return f"{system}:{name}"
         if isinstance(state_model, str) and state_model.strip():
             return state_model.strip()
         return None
@@ -933,6 +959,8 @@ class TelegramChannel:
         # take much longer, so repeat it until a draft starts or the turn ends.
         is_set = getattr(stopped, "is_set", None)
         while True:
+            if callable(is_set) and is_set():
+                return
             wait = TYPING_INTERVAL_SECONDS
             try:
                 self.bot.send_typing(chat_id)
