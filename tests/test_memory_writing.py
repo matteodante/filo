@@ -146,3 +146,21 @@ def test_inline_report_rejection_says_exactly_what_to_change(tmp_path) -> None:
     ).respond("Most nights I wake at four.")
     assert any("content may only drop words from evidence_quote" in item for item in seen)
     assert _active(store) == ["I wake at four"]
+
+
+def test_report_tool_docstring_includes_strengths_resources_and_exceptions(tmp_path) -> None:
+    descriptions: dict[str, str] = {}
+
+    async def stream(_messages: list[Any], info: Any):
+        for tool in info.function_tools:
+            descriptions[tool.name] = tool.description or ""
+        yield "Understood."
+
+    ChatSession(
+        FunctionModel(stream_function=stream),
+        ProtocolPack.load(ROOT),
+        MemoryStore(tmp_path),
+        "en-US",
+    ).respond("Hello.")
+    desc = descriptions["record_user_reports"].lower()
+    assert "strengths" in desc and "resources" in desc and "exceptions" in desc

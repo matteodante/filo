@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import contextlib
 import json
 import math
+import re
 import threading
 import time
 import webbrowser
 from collections.abc import Awaitable, Callable
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
 
 import httpx2
 from openai import OpenAIError
@@ -41,6 +41,46 @@ JWT_CLAIM = "https://api.openai.com/auth"
 SECRET_NAME = "openai-codex"
 LOCK_NAME = "codex-auth.lock"
 REFRESH_MARGIN_SECONDS = 60
+AUTH_TIMEOUT = httpx2.Timeout(30.0, connect=10.0, read=20.0, write=10.0, pool=10.0)
+_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_CLIENT_LOCK = threading.Lock()
+_DEFAULT_CLIENT: httpx2.Client | None = None
+
+
+def _user_agent() -> str:
+    try:
+        return f"filo-cli/{version('filo-cli')}"
+    except PackageNotFoundError:
+        return "filo-cli/0"
+
+
+def _auth_client(*, transport: httpx2.BaseTransport | None = None) -> httpx2.Client:
+    return httpx2.Client(
+        timeout=AUTH_TIMEOUT,
+        headers={"User-Agent": _user_agent()},
+        transport=transport,
+    )
+
+
+def _default_client() -> httpx2.Client:
+    global _DEFAULT_CLIENT
+    with _CLIENT_LOCK:
+        if _DEFAULT_CLIENT is None or _DEFAULT_CLIENT.is_closed:
+            _DEFAULT_CLIENT = _auth_client()
+        return _DEFAULT_CLIENT
+
+
+def close_auth_client() -> None:
+    """Close the shared synchronous OAuth HTTP client if one was opened."""
+    global _DEFAULT_CLIENT
+    with _CLIENT_LOCK:
+        client = _DEFAULT_CLIENT
+        _DEFAULT_CLIENT = None
+    if client is not None and not client.is_closed:
+        client.close()
+
+
+atexit.register(close_auth_client)
 
 
 class CodexCredential(BaseModel):
@@ -63,9 +103,9 @@ class LoginRequired(AuthError):
 
 
 class _HTTPError(AuthError):
-    def __init__(self, status: int, body: str) -> None:
-        # The body stays out of the message: a token endpoint response must
-        # never reach a log through an exception string.
+    def __init__(self, status: int, body: str = "") -> None:
+        # The body stays out of the message and off the instance: a token endpoint response
+        # must never reach a log or traceback through an exception string or attribute.
         code = _error_code(body)
         super().__init__(
             f"OpenAI authentication failed (HTTP {status}"
@@ -73,7 +113,7 @@ class _HTTPError(AuthError):
             + ". Run `filo auth login` if this persists."
         )
         self.status = status
-        self.body = body
+        self.code = code
 
 
 def login_codex(
@@ -83,54 +123,58 @@ def login_codex(
     open_browser: Callable[[str], object] = webbrowser.open,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
+    transport: httpx2.BaseTransport | None = None,
 ) -> CodexCredential:
-    device = _request_json(DEVICE_USER_CODE_URL, {"client_id": CLIENT_ID})
-    device_id = _required_str(device, "device_auth_id")
-    user_code = _required_str(device, "user_code")
-    interval_value = device.get("interval", 5)
-    if isinstance(interval_value, str):
-        try:
-            interval_value = int(interval_value.strip(), 10)
-        except ValueError as error:
-            raise AuthError(
-                "OpenAI authentication response contains an invalid interval."
-            ) from error
-    if (
-        not isinstance(interval_value, int | float)
-        or isinstance(interval_value, bool)
-        or not math.isfinite(interval_value)
-        or interval_value <= 0
-    ):
-        raise AuthError("OpenAI authentication response contains an invalid interval.")
-    interval = max(1.0, float(interval_value))
-    notify(f"Open {DEVICE_VERIFICATION_URI} and enter code: {user_code}")
-    open_browser(DEVICE_VERIFICATION_URI)
+    with _auth_client(transport=transport) as client:
+        device = _request_json(DEVICE_USER_CODE_URL, {"client_id": CLIENT_ID}, client=client)
+        device_id = _required_str(device, "device_auth_id")
+        user_code = _required_str(device, "user_code")
+        interval_value = device.get("interval", 5)
+        if isinstance(interval_value, str):
+            try:
+                interval_value = int(interval_value.strip(), 10)
+            except ValueError as error:
+                raise AuthError(
+                    "OpenAI authentication response contains an invalid interval."
+                ) from error
+        if (
+            not isinstance(interval_value, int | float)
+            or isinstance(interval_value, bool)
+            or not math.isfinite(interval_value)
+            or interval_value <= 0
+        ):
+            raise AuthError("OpenAI authentication response contains an invalid interval.")
+        interval = max(1.0, float(interval_value))
+        notify(f"Open {DEVICE_VERIFICATION_URI} and enter code: {user_code}")
+        open_browser(DEVICE_VERIFICATION_URI)
 
-    deadline = monotonic() + 15 * 60
-    while monotonic() < deadline:
-        sleep(interval)
-        try:
-            result = _request_json(
-                DEVICE_TOKEN_URL,
-                {"device_auth_id": device_id, "user_code": user_code},
+        deadline = monotonic() + 15 * 60
+        while monotonic() < deadline:
+            sleep(interval)
+            try:
+                result = _request_json(
+                    DEVICE_TOKEN_URL,
+                    {"device_auth_id": device_id, "user_code": user_code},
+                    client=client,
+                )
+            except _HTTPError as error:
+                code = error.code
+                if error.status in {403, 404} or code == "deviceauth_authorization_pending":
+                    continue
+                if code == "slow_down":
+                    interval += 5
+                    continue
+                raise
+            credential = _exchange_code(
+                _required_str(result, "authorization_code"),
+                _required_str(result, "code_verifier"),
+                client=client,
             )
-        except _HTTPError as error:
-            code = _error_code(error.body)
-            if error.status in {403, 404} or code == "deviceauth_authorization_pending":
-                continue
-            if code == "slow_down":
-                interval += 5
-                continue
-            raise
-        credential = _exchange_code(
-            _required_str(result, "authorization_code"),
-            _required_str(result, "code_verifier"),
-        )
-        # A running listener may be refreshing the previous login; writing
-        # under its lock keeps that refresh from overwriting this one.
-        with credential_lock(store):
-            save_credential(store, credential)
-        return credential
+            # A running listener may be refreshing the previous login; writing
+            # under its lock keeps that refresh from overwriting this one.
+            with credential_lock(store):
+                save_credential(store, credential)
+            return credential
     raise AuthError("ChatGPT login timed out after 15 minutes.")
 
 
@@ -168,10 +212,19 @@ class CodexTokenSource(OpenAICodexCredentialSource):
         *,
         clock: Callable[[], float] = time.time,
         refresh: Callable[[str], CodexCredential] | None = None,
+        transport: httpx2.BaseTransport | None = None,
     ) -> None:
         self._store = store
         self._clock = clock
-        self._refresh = refresh or _refresh
+        self._refresh = (
+            refresh
+            if refresh is not None
+            else (
+                (lambda token: _refresh(token, transport=transport))
+                if transport is not None
+                else _refresh
+            )
+        )
         self._lock_path = store.directory / LOCK_NAME
         self._thread_lock = threading.Lock()
 
@@ -276,9 +329,13 @@ def _provider_credentials(credential: CodexCredential) -> OpenAICodexCredentials
 
 
 def codex_model(
-    store: MemoryStore, model_name: str, *, check_login: bool = True
+    store: MemoryStore,
+    model_name: str,
+    *,
+    check_login: bool = True,
+    transport: httpx2.BaseTransport | None = None,
 ) -> OpenAICodexModel:
-    tokens = CodexTokenSource(store)
+    tokens = CodexTokenSource(store, transport=transport)
     if check_login:
         # Fail at startup rather than on the first message when login is needed.
         tokens.current()
@@ -295,13 +352,19 @@ def codex_model(
             ),
         ),
         settings=OpenAIResponsesModelSettings(
-            openai_reasoning_effort="medium",
+            thinking="medium",
             openai_text_verbosity="low",
         ),
     )
 
 
-def _exchange_code(code: str, verifier: str) -> CodexCredential:
+def _exchange_code(
+    code: str,
+    verifier: str,
+    *,
+    client: httpx2.Client | None = None,
+    transport: httpx2.BaseTransport | None = None,
+) -> CodexCredential:
     token = _request_json(
         TOKEN_URL,
         {
@@ -312,11 +375,18 @@ def _exchange_code(code: str, verifier: str) -> CodexCredential:
             "redirect_uri": DEVICE_REDIRECT_URI,
         },
         form=True,
+        client=client,
+        transport=transport,
     )
     return _credential_from_token(token)
 
 
-def _refresh(refresh_token: str) -> CodexCredential:
+def _refresh(
+    refresh_token: str,
+    *,
+    client: httpx2.Client | None = None,
+    transport: httpx2.BaseTransport | None = None,
+) -> CodexCredential:
     token = _request_json(
         TOKEN_URL,
         {
@@ -325,6 +395,8 @@ def _refresh(refresh_token: str) -> CodexCredential:
             "client_id": CLIENT_ID,
         },
         form=True,
+        client=client,
+        transport=transport,
     )
     return _credential_from_token(token)
 
@@ -375,27 +447,40 @@ def _account_id(token: str) -> str:
     return account_id
 
 
-def _request_json(url: str, payload: dict[str, object], *, form: bool = False) -> dict[str, object]:
+def _post_request(
+    client: httpx2.Client, url: str, payload: dict[str, object], *, form: bool
+) -> httpx2.Response:
     if form:
-        data = urlencode(payload).encode()
-        content_type = "application/x-www-form-urlencoded"
-    else:
-        data = json.dumps(payload).encode()
-        content_type = "application/json"
-    request = Request(
-        url,
-        data=data,
-        headers={"Content-Type": content_type, "User-Agent": "filo-cli/0.1"},
-        method="POST",
-    )
+        return client.post(url, data={key: str(value) for key, value in payload.items()})
+    return client.post(url, json=payload)
+
+
+def _request_json(
+    url: str,
+    payload: dict[str, object],
+    *,
+    form: bool = False,
+    client: httpx2.Client | None = None,
+    transport: httpx2.BaseTransport | None = None,
+) -> dict[str, object]:
     try:
-        with urlopen(request, timeout=30) as response:
-            result = json.load(response)
-    except HTTPError as error:
-        body = error.read().decode(errors="replace")
-        raise _HTTPError(error.code, body) from error
-    except (URLError, TimeoutError, json.JSONDecodeError) as error:
-        raise AuthError(f"OpenAI authentication request failed: {error}") from error
+        if client is not None:
+            response = _post_request(client, url, payload, form=form)
+        elif transport is not None:
+            with _auth_client(transport=transport) as scoped:
+                response = _post_request(scoped, url, payload, form=form)
+        else:
+            response = _post_request(_default_client(), url, payload, form=form)
+    except httpx2.TimeoutException:
+        raise AuthError("OpenAI authentication request timed out.") from None
+    except (httpx2.HTTPError, OSError) as error:
+        raise AuthError(f"OpenAI authentication request failed ({type(error).__name__}).") from None
+    if response.status_code >= 400:
+        raise _HTTPError(response.status_code, response.text) from None
+    try:
+        result = response.json()
+    except ValueError:
+        raise AuthError("OpenAI authentication returned a malformed response.") from None
     if not isinstance(result, dict):
         raise AuthError("OpenAI authentication returned an invalid response.")
     return result
@@ -410,9 +495,18 @@ def _required_str(value: dict[str, object], key: str) -> str:
 
 def _error_code(body: str) -> str | None:
     try:
-        error = json.loads(body).get("error")
-    except (json.JSONDecodeError, AttributeError):
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
         return None
+    if not isinstance(parsed, dict):
+        return None
+    error = parsed.get("error")
     if isinstance(error, str):
-        return error
-    return error.get("code") if isinstance(error, dict) else None
+        code: object = error
+    elif isinstance(error, dict):
+        code = error.get("code")
+    else:
+        code = None
+    if isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code):
+        return code
+    return None

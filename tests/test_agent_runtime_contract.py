@@ -1,13 +1,18 @@
+import asyncio
 import json
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic_ai import models
-from pydantic_ai.exceptions import AgentRunError, UsageLimitExceeded
+from pydantic_ai import CancellationToken, models
+from pydantic_ai.exceptions import AgentRunError, RunCancelled, UsageLimitExceeded
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.usage import RequestUsage
 
-from filo.chat import ChatSession, TurnStreamEvent, TurnStreamKind
+from filo.chat import ChatSession, ChatTurn, TurnResult, TurnStreamEvent, TurnStreamKind
 from filo.memory import MemoryStore
 from filo.protocol import ProtocolPack
 
@@ -93,6 +98,7 @@ def test_stream_replaces_rejected_draft_and_persists_only_valid_reply(tmp_path) 
         on_event=events.append,
     )
     replies = [event.text for event in events if event.kind is TurnStreamKind.REPLY]
+    assert "" in replies  # ModelResponseRejectedEvent cleared the rejected draft before retry
     assert replies[-1] == turn.text == "**Valid reply.**"
     transcript = store.session_transcript(store.active_session().id)  # type: ignore[union-attr]
     assert "x" * 4_001 not in transcript
@@ -222,3 +228,157 @@ def test_tool_budget_rejects_twenty_fifth_call_without_commit(tmp_path) -> None:
             "Help me understand this."
         )
     assert store.session_transcript(store.active_session().id) == ""  # type: ignore[union-attr]
+
+
+def test_respond_async_streams_commits_usage_and_prefers_real_input_tokens(
+    tmp_path: Path,
+) -> None:
+    assert TurnResult is ChatTurn
+
+    class UsageStream(StreamedResponse):
+        async def _get_event_iterator(self):
+            self._usage = RequestUsage(
+                input_tokens=4_321,
+                output_tokens=123,
+                cache_read_tokens=2_000,
+                cache_write_tokens=500,
+            )
+            for event in self._parts_manager.handle_text_delta(
+                vendor_part_id="text", content="Async reply."
+            ):
+                yield event
+
+        @property
+        def model_name(self) -> str:
+            return "fake-usage-model"
+
+        @property
+        def provider_name(self) -> str:
+            return "fake"
+
+        @property
+        def provider_url(self) -> str:
+            return "https://fake.test"
+
+        @property
+        def timestamp(self) -> datetime:
+            return datetime.now(UTC)
+
+    class UsageModel(Model):
+        @property
+        def model_name(self) -> str:
+            return "fake-usage-model"
+
+        @property
+        def system(self) -> str:
+            return "function"
+
+        async def request(self, messages, model_settings, model_request_parameters):
+            raise NotImplementedError
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages,
+            model_settings,
+            model_request_parameters: ModelRequestParameters,
+            run_context=None,
+        ):
+            yield UsageStream(model_request_parameters=model_request_parameters)
+
+    store = MemoryStore(tmp_path)
+    events: list[TurnStreamEvent] = []
+    committed: list[ChatTurn] = []
+    chat = ChatSession(UsageModel(), _pack(), store, "en-US")
+
+    turn = asyncio.run(
+        chat.respond_async(
+            "Hello asynchronously.",
+            on_stream=events.append,
+            on_commit=committed.append,
+        )
+    )
+
+    assert turn.text == "Async reply."
+    assert committed == [turn]
+    assert any(
+        event.kind is TurnStreamKind.REPLY and event.text == "Async reply." for event in events
+    )
+    assert turn.input_tokens == 4_321
+    assert turn.output_tokens == 123
+    assert turn.cache_read_tokens == 2_000
+    assert turn.cache_write_tokens == 500
+    assert turn.cost_usd is None  # Unknown/function model never raises on cost estimation
+    active = store.active_session()
+    assert active is not None
+    assert active.last_context_tokens == 4_321
+
+
+def test_respond_async_cancellation_leaves_store_unchanged(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+
+    # 1. Pre-cancelled token never writes a session or turn.
+    pre = CancellationToken()
+    pre.cancel()
+    chat = ChatSession(
+        FunctionModel(stream_function=lambda *_: _never_yield()), _pack(), store, "en-US"
+    )
+    with pytest.raises(RunCancelled):
+        asyncio.run(chat.respond_async("Should not run.", cancellation_token=pre))
+    assert store.list_sessions() == []
+    assert chat.failed_text is None
+
+    # 2. Mid-stream CancellationToken cancellation commits zero partial writes.
+    token = CancellationToken()
+
+    async def cancel_mid_stream(messages: list[Any], _info: Any):
+        if not _has_tool_return(messages):
+            yield _record_user_report_call()
+            return
+        yield "Partial "
+        token.cancel()
+        await asyncio.sleep(0.05)
+        yield "never finished"
+
+    chat2 = ChatSession(FunctionModel(stream_function=cancel_mid_stream), _pack(), store, "en-US")
+    with pytest.raises(RunCancelled):
+        asyncio.run(chat2.respond_async("I feel pressure at work.", cancellation_token=token))
+    assert store.list_claims() == []
+    active = store.active_session()
+    assert active is not None
+    assert store.session_transcript(active.id) == ""
+    assert chat2.failed_text is None
+
+    # 3. External asyncio.Task cancellation also commits zero partial writes and propagates cleanly.
+    async def slow_stream(_messages: list[Any], _info: Any):
+        yield "Starting..."
+        await asyncio.sleep(10)
+
+    async def run_and_cancel_task() -> None:
+        chat3 = ChatSession(FunctionModel(stream_function=slow_stream), _pack(), store, "en-US")
+        task = asyncio.create_task(chat3.respond_async("Interrupt me."))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_and_cancel_task())
+    assert store.list_claims() == []
+    assert store.session_transcript(active.id) == ""
+
+
+async def _never_yield():
+    if False:  # pragma: no cover
+        yield ""
+
+
+def test_estimate_cost_usd_computes_known_models_and_never_raises_on_unknown() -> None:
+    from pydantic_ai.usage import RunUsage
+
+    from filo.chat import _estimate_cost_usd
+
+    usage = RunUsage(input_tokens=1_000, output_tokens=200)
+    known = _estimate_cost_usd(usage, "openai:gpt-4o")
+    assert known is not None and known > 0
+    assert _estimate_cost_usd(usage, "local:unknown-gguf") is None
+    assert _estimate_cost_usd(usage, "test") is None

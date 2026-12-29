@@ -2,46 +2,63 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
-from collections.abc import AsyncIterable, Callable
+from collections.abc import AsyncIterable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Any, cast
 
+import genai_prices
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_ai import (
     Agent,
     AgentStreamEvent,
+    CancellationToken,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessagesTypeAdapter,
     ModelRequest,
     ModelResponse,
+    ModelResponseRejectedEvent,
     ModelRetry,
+    NativeOutput,
     PartDeltaEvent,
     PartStartEvent,
+    PromptedOutput,
     RunContext,
     TextOutput,
     TextPartDelta,
     ToolOutput,
     UsageLimits,
 )
+from pydantic_ai.capabilities import AbstractCapability, Caching, ProcessHistory, Thinking
+from pydantic_ai.exceptions import (
+    ModelHTTPError,
+    RunCancelled,
+    UnexpectedModelBehavior,
+    UserError,
+)
 from pydantic_ai.messages import (
+    CachePoint,
+    InstructionPart,
     TextPart,
     ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, infer_model
+from pydantic_ai.usage import RunUsage
 
 from filo.failures import ContextFull
 from filo.memory import (
     FORMULATION_LIST_FIELDS,
+    MAX_FORGET_QUOTES,
     MIN_FORGET_QUOTE_WORDS,
     CaseContextResult,
     ClaimCorrection,
@@ -52,6 +69,7 @@ from filo.memory import (
     InterventionDecision,
     InterventionRecord,
     InterventionState,
+    MemoryItem,
     MemoryMode,
     MemoryStore,
     SessionEndReason,
@@ -75,7 +93,236 @@ RETRIEVAL_QUERY_MAX_CHARS = 2_000
 CONSOLIDATION_CHUNK_CHARS = 20_000
 CONSOLIDATION_MAX_CHUNKS = 8
 MAX_LOOKUP_CHARS = 6_000
+MAX_BROAD_LOOKUP_CHARS = 10_000
 MAX_REPLY_CHARS = 4_000
+HYPOTHESIS_FORMULATION_FIELDS = frozenset({"open_hypotheses", "shared_hypotheses"})
+SELF_CONTAINED_QUERY_MIN_CONTENT_WORDS = 6
+_THINKING_SETTING_KEYS = (
+    "thinking",
+    "openai_reasoning_effort",
+    "anthropic_thinking",
+    "google_thinking_config",
+    "openrouter_reasoning",
+)
+_MEMORY_REFERENCE_RE = re.compile(
+    r"\b(?:"
+    r"forget|dimentica(?:re|lo|la|li|le)?|cancella(?:re)?|"
+    r"remember|ricord(?:i|a|are)?|"
+    r"actually|in\s+realt[àa]|veramente|"
+    r"correction|corregg(?:i|ere)|sbagliat[oa]|"
+    r"stop\s+bringing\s+up|non\s+tirare\s+pi[ùu]\s+fuori|drop\s+it|never\s+mind|lascia\s+perdere"
+    r")\b",
+    re.IGNORECASE,
+)
+_QUERY_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "again",
+        "all",
+        "also",
+        "anche",
+        "ancora",
+        "and",
+        "any",
+        "anymore",
+        "are",
+        "aveva",
+        "avevo",
+        "been",
+        "before",
+        "being",
+        "both",
+        "but",
+        "can",
+        "che",
+        "chi",
+        "come",
+        "con",
+        "could",
+        "cui",
+        "dagli",
+        "dai",
+        "dal",
+        "dall",
+        "dalla",
+        "dalle",
+        "dallo",
+        "degli",
+        "dei",
+        "del",
+        "dell",
+        "della",
+        "delle",
+        "dello",
+        "did",
+        "does",
+        "don",
+        "dove",
+        "each",
+        "era",
+        "erano",
+        "ero",
+        "essere",
+        "for",
+        "fra",
+        "from",
+        "gia",
+        "già",
+        "gli",
+        "had",
+        "hai",
+        "hanno",
+        "has",
+        "have",
+        "her",
+        "here",
+        "hers",
+        "him",
+        "his",
+        "how",
+        "into",
+        "its",
+        "just",
+        "lei",
+        "loro",
+        "lui",
+        "may",
+        "mia",
+        "mie",
+        "miei",
+        "might",
+        "mine",
+        "mio",
+        "molto",
+        "more",
+        "most",
+        "negli",
+        "nei",
+        "nel",
+        "nell",
+        "nella",
+        "nelle",
+        "nello",
+        "noi",
+        "non",
+        "nor",
+        "nostra",
+        "nostro",
+        "not",
+        "off",
+        "one",
+        "only",
+        "onto",
+        "oppure",
+        "our",
+        "ours",
+        "out",
+        "over",
+        "per",
+        "perche",
+        "perché",
+        "però",
+        "piu",
+        "più",
+        "please",
+        "poco",
+        "poi",
+        "qua",
+        "quale",
+        "quali",
+        "quando",
+        "quante",
+        "quanti",
+        "quanto",
+        "quell",
+        "quella",
+        "quelle",
+        "quelli",
+        "quello",
+        "quest",
+        "questa",
+        "queste",
+        "questi",
+        "questo",
+        "qui",
+        "really",
+        "same",
+        "sei",
+        "shall",
+        "she",
+        "should",
+        "siamo",
+        "siete",
+        "some",
+        "sono",
+        "stata",
+        "state",
+        "stati",
+        "stato",
+        "sua",
+        "such",
+        "sue",
+        "sugli",
+        "sui",
+        "sul",
+        "sull",
+        "sulla",
+        "sulle",
+        "sullo",
+        "suo",
+        "suoi",
+        "than",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "thing",
+        "things",
+        "this",
+        "those",
+        "through",
+        "too",
+        "tra",
+        "true",
+        "tua",
+        "tue",
+        "tuo",
+        "tuoi",
+        "tutte",
+        "tutti",
+        "tutto",
+        "una",
+        "under",
+        "uno",
+        "very",
+        "voi",
+        "vostra",
+        "vostro",
+        "was",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "will",
+        "with",
+        "would",
+        "yes",
+        "you",
+        "your",
+        "yours",
+    }
+)
 MAX_CONTEXT_WINDOW_TOKENS = 128_000
 MIN_CONTEXT_WINDOW_TOKENS = 16_000
 CONTEXT_OUTPUT_RESERVE_RATIO = 0.1
@@ -128,6 +375,11 @@ class InterventionAction(StrictModel):
         default=None,
         description="When the person means to try it, in their own words, such as 'Monday "
         "before the team call'.",
+    )
+    if_then_plan: ShortText | None = Field(
+        default=None,
+        description="An implementation intention ('if [obstacle or cue], then I will [action]') "
+        "the person chose for trying it.",
     )
     context: ShortText | None = None
     outcome: ShortText | None = None
@@ -185,6 +437,8 @@ class TurnActions:
     intervention: InterventionAction | None = None
     support_choices: list[SupportChoiceAction] = field(default_factory=list)
     forget_quotes: list[str] = field(default_factory=list)
+    forget_round_ids: list[int] = field(default_factory=list)
+    forget_topic_terms: list[str] = field(default_factory=list)
     forget_request_quote: str | None = None
     # A correction keeps its own round retrievable; one plain forget request in the turn does not.
     forget_keeps_request: bool = True
@@ -202,6 +456,7 @@ class TurnContext:
     user_text: str
     available_claims: dict[str, ContextClaim]
     active_interventions: dict[str, InterventionRecord]
+    available_excerpt_ids: set[int] = field(default_factory=set)
     message_time: datetime = field(default_factory=lambda: datetime.now(UTC))
     actions: TurnActions = field(default_factory=TurnActions)
 
@@ -272,6 +527,14 @@ class ChatTurn:
     notice: str | None = None
     tool_trace: str | None = None
     metadata: FiloTurnOutput | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    cost_usd: float | None = None
+
+
+TurnResult = ChatTurn
 
 
 class TurnStreamKind(StrEnum):
@@ -306,6 +569,13 @@ async def _stream_model_events(
         elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
             text_parts[event.index] = text_parts.get(event.index, "") + event.delta.content_delta
             emit(TurnStreamEvent(TurnStreamKind.REPLY, _joined_text_parts(text_parts)))
+        elif isinstance(event, ModelResponseRejectedEvent):
+            had_text = bool(text_parts) or any(
+                isinstance(part, TextPart) and part.content for part in event.response.parts
+            )
+            text_parts.clear()
+            if had_text:
+                emit(TurnStreamEvent(TurnStreamKind.REPLY, ""))
         elif isinstance(event, FunctionToolCallEvent):
             emit(
                 TurnStreamEvent(
@@ -370,6 +640,20 @@ def _joined_text_parts(parts: dict[int, str]) -> str:
     return "".join(parts[index] for index in sorted(parts))
 
 
+@dataclass
+class _PreparedTurn:
+    session: SessionRecord
+    rendered_instructions: str
+    context_json: str
+    context_part: UserPromptPart
+    history: list[ModelRequest | ModelResponse]
+    message_history: list[ModelRequest | ModelResponse]
+    deps: TurnContext
+    agent: Agent[TurnContext, FiloTurnOutput]
+    event_stream_handler: Callable[[RunContext[TurnContext], AsyncIterable[AgentStreamEvent]], Any]
+    notice: str | None
+
+
 class ChatSession:
     def __init__(
         self,
@@ -381,6 +665,7 @@ class ChatSession:
         *,
         memory_mode: MemoryMode = MemoryMode.STANDARD,
         deletion_epoch: Callable[[], int] | None = None,
+        defer_consolidation: bool = False,
     ) -> None:
         if locale not in protocol.locales:
             raise ValueError(f"Locale not supported by protocol: {locale}")
@@ -389,6 +674,7 @@ class ChatSession:
         self.memory = memory
         self.locale = locale
         self.memory_mode = memory_mode
+        self.defer_consolidation = defer_consolidation
         if context_window_tokens < MIN_CONTEXT_WINDOW_TOKENS:
             raise ValueError(
                 f"Conversation models require at least {MIN_CONTEXT_WINDOW_TOKENS} context tokens."
@@ -407,6 +693,11 @@ class ChatSession:
         # A session whose first turn needed less case data keeps that limit, so later turns
         # fit too instead of rolling over every time.
         self._context_limit: tuple[str, int] | None = None
+        self._pending_consolidation_ids: list[str] = []
+
+    @property
+    def pending_consolidation_ids(self) -> tuple[str, ...]:
+        return tuple(self._pending_consolidation_ids)
 
     @property
     def failed_text(self) -> str | None:
@@ -423,12 +714,48 @@ class ChatSession:
         now: datetime | None = None,
         on_event: Callable[[TurnStreamEvent], None] | None = None,
         on_commit: Callable[[ChatTurn], None] | None = None,
+        *,
+        cancellation_token: CancellationToken | None = None,
     ) -> ChatTurn:
         """Run one turn; ``on_commit`` runs inside the turn's storage transaction."""
         if text.lstrip().startswith("/"):
             raise ValueError("Commands must be handled outside the conversation.")
+        if cancellation_token is not None and cancellation_token.cancelled:
+            raise RunCancelled("Run cancelled before starting.")
         try:
-            turn = self._respond(text, now, on_event, on_commit)
+            turn = self._respond(text, now, on_event, on_commit, cancellation_token)
+        except RunCancelled:
+            raise
+        except Exception:
+            self._failed = None
+            with suppress(Exception):  # Without a known counter, nothing is kept for /retry.
+                self._failed = (text, self._deletion_epoch())
+            raise
+        self._failed = None
+        return turn
+
+    async def respond_async(
+        self,
+        text: str,
+        *,
+        on_stream: Callable[[TurnStreamEvent], None] | None = None,
+        on_event: Callable[[TurnStreamEvent], None] | None = None,
+        on_commit: Callable[[ChatTurn], None] | None = None,
+        now: datetime | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> ChatTurn:
+        """Run one turn asynchronously with native cancellation and streaming support."""
+        if text.lstrip().startswith("/"):
+            raise ValueError("Commands must be handled outside the conversation.")
+        if cancellation_token is not None and cancellation_token.cancelled:
+            raise RunCancelled("Run cancelled before starting.")
+        stream_callback = on_stream if on_stream is not None else on_event
+        try:
+            turn = await self._respond_async(
+                text, now, stream_callback, on_commit, cancellation_token
+            )
+        except (RunCancelled, asyncio.CancelledError):
+            raise
         except Exception:
             self._failed = None
             with suppress(Exception):  # Without a known counter, nothing is kept for /retry.
@@ -443,8 +770,67 @@ class ChatSession:
         now: datetime | None,
         on_event: Callable[[TurnStreamEvent], None] | None,
         on_commit: Callable[[ChatTurn], None] | None,
+        cancellation_token: CancellationToken | None,
     ) -> ChatTurn:
         session = self._current_session(now)
+        prepared = self._prepare_turn(session, text, now, on_event, rollover=self._rollover_sync)
+        result = prepared.agent.run_sync(
+            text,
+            deps=prepared.deps,
+            message_history=prepared.message_history,
+            conversation_id=prepared.session.id,
+            usage_limits=TURN_LIMITS,
+            cancellation_token=cancellation_token,
+            event_stream_handler=prepared.event_stream_handler,
+        )
+        return self._finalize_turn(prepared, text, now, result, on_event, on_commit)
+
+    async def _respond_async(
+        self,
+        text: str,
+        now: datetime | None,
+        on_event: Callable[[TurnStreamEvent], None] | None,
+        on_commit: Callable[[ChatTurn], None] | None,
+        cancellation_token: CancellationToken | None,
+    ) -> ChatTurn:
+        session = await self._current_session_async(now)
+        prepared = await self._prepare_turn_async(session, text, now, on_event)
+        result = await prepared.agent.run(
+            text,
+            deps=prepared.deps,
+            message_history=prepared.message_history,
+            conversation_id=prepared.session.id,
+            usage_limits=TURN_LIMITS,
+            cancellation_token=cancellation_token,
+            event_stream_handler=prepared.event_stream_handler,
+        )
+        return self._finalize_turn(prepared, text, now, result, on_event, on_commit)
+
+    def _rollover_sync(self, session: SessionRecord, now: datetime | None) -> None:
+        if self.defer_consolidation:
+            self._close_for_deferred_consolidation(
+                session, now, end_reason=SessionEndReason.CONTEXT_LIMIT
+            )
+        else:
+            self._consolidate(session, now, end_reason=SessionEndReason.CONTEXT_LIMIT)
+
+    async def _rollover_async(self, session: SessionRecord, now: datetime | None) -> None:
+        if self.defer_consolidation:
+            self._close_for_deferred_consolidation(
+                session, now, end_reason=SessionEndReason.CONTEXT_LIMIT
+            )
+        else:
+            await self._consolidate_async(session, now, end_reason=SessionEndReason.CONTEXT_LIMIT)
+
+    def _prepare_turn(
+        self,
+        session: SessionRecord,
+        text: str,
+        now: datetime | None,
+        on_event: Callable[[TurnStreamEvent], None] | None,
+        *,
+        rollover: Callable[[SessionRecord, datetime | None], None],
+    ) -> _PreparedTurn:
         first_turn = not self.memory.session_messages(session.id, turn_limit=1)
         context = self.memory.retrieve_case_context(
             self._retrieval_query(session, text),
@@ -453,20 +839,23 @@ class ChatSession:
             follow_up_before=session.started_at if first_turn else None,
         )
         history = self.memory.load_session_history(session.id)
-        instructions = self._instructions(context, session, history, now)
+        instruction_parts = self._instruction_parts(context, session, history, now)
+        rendered_instructions = _render_instruction_parts(instruction_parts)
         limit = MAX_CONTEXT_CHARS
         if self._context_limit is not None and self._context_limit[0] == session.id:
             limit = self._context_limit[1]
         context_json = _bounded_context_json(context, limit)
-        estimated_tokens = _estimate_context_tokens(instructions, context_json, history, text)
+        estimated_tokens = _estimate_context_tokens(
+            rendered_instructions, context_json, history, text
+        )
         notice: str | None = None
         if estimated_tokens > self.input_token_budget and not history:
             # Nothing to roll over: a small model window gets less case data instead.
             context_json = self._fitted_context_json(
-                context, instructions, history, text, session.id
+                context, rendered_instructions, history, text, session.id
             )
         elif estimated_tokens > self.input_token_budget:
-            self._consolidate(session, now, end_reason=SessionEndReason.CONTEXT_LIMIT)
+            rollover(session, now)
             session = self.memory.start_session(now)
             context = self.memory.retrieve_case_context(
                 text,
@@ -475,13 +864,109 @@ class ChatSession:
                 follow_up_before=session.started_at,
             )
             history = []
-            instructions = self._instructions(context, session, history, now)
+            instruction_parts = self._instruction_parts(context, session, history, now)
+            rendered_instructions = _render_instruction_parts(instruction_parts)
             context_json = self._fitted_context_json(
-                context, instructions, history, text, session.id
+                context, rendered_instructions, history, text, session.id
             )
             notice = self._context_rollover_notice()
+        return self._build_prepared_turn(
+            session,
+            text,
+            now,
+            context,
+            history,
+            instruction_parts,
+            rendered_instructions,
+            context_json,
+            on_event,
+            notice,
+        )
 
+    async def _prepare_turn_async(
+        self,
+        session: SessionRecord,
+        text: str,
+        now: datetime | None,
+        on_event: Callable[[TurnStreamEvent], None] | None,
+    ) -> _PreparedTurn:
+        first_turn = not self.memory.session_messages(session.id, turn_limit=1)
+        context = self.memory.retrieve_case_context(
+            self._retrieval_query(session, text),
+            allow_index_write=self.memory_mode is MemoryMode.STANDARD,
+            now=now,
+            follow_up_before=session.started_at if first_turn else None,
+        )
+        history = self.memory.load_session_history(session.id)
+        instruction_parts = self._instruction_parts(context, session, history, now)
+        rendered_instructions = _render_instruction_parts(instruction_parts)
+        limit = MAX_CONTEXT_CHARS
+        if self._context_limit is not None and self._context_limit[0] == session.id:
+            limit = self._context_limit[1]
+        context_json = _bounded_context_json(context, limit)
+        estimated_tokens = _estimate_context_tokens(
+            rendered_instructions, context_json, history, text
+        )
+        notice: str | None = None
+        if estimated_tokens > self.input_token_budget and not history:
+            context_json = self._fitted_context_json(
+                context, rendered_instructions, history, text, session.id
+            )
+        elif estimated_tokens > self.input_token_budget:
+            await self._rollover_async(session, now)
+            session = self.memory.start_session(now)
+            context = self.memory.retrieve_case_context(
+                text,
+                allow_index_write=self.memory_mode is MemoryMode.STANDARD,
+                now=now,
+                follow_up_before=session.started_at,
+            )
+            history = []
+            instruction_parts = self._instruction_parts(context, session, history, now)
+            rendered_instructions = _render_instruction_parts(instruction_parts)
+            context_json = self._fitted_context_json(
+                context, rendered_instructions, history, text, session.id
+            )
+            notice = self._context_rollover_notice()
+        return self._build_prepared_turn(
+            session,
+            text,
+            now,
+            context,
+            history,
+            instruction_parts,
+            rendered_instructions,
+            context_json,
+            on_event,
+            notice,
+        )
+
+    def _conversation_capabilities(
+        self, context_part: UserPromptPart, history_len: int
+    ) -> list[AbstractCapability[Any]]:
+        capabilities: list[AbstractCapability[Any]] = [
+            Caching(),
+            ProcessHistory(_context_envelope_injector(context_part, history_len)),
+        ]
+        if not _model_has_thinking_setting(self.model):
+            capabilities.append(Thinking("medium"))
+        return capabilities
+
+    def _build_prepared_turn(
+        self,
+        session: SessionRecord,
+        text: str,
+        now: datetime | None,
+        context: CaseContextResult,
+        history: list[ModelRequest | ModelResponse],
+        instruction_parts: list[InstructionPart],
+        rendered_instructions: str,
+        context_json: str,
+        on_event: Callable[[TurnStreamEvent], None] | None,
+        notice: str | None,
+    ) -> _PreparedTurn:
         available_claims = _context_claims(context)
+        available_excerpt_ids = {item.message_id for item in context.relevant_excerpts}
         active_interventions = {
             item.id: record
             for item in context.active_interventions
@@ -494,6 +979,7 @@ class ChatSession:
             user_text=text,
             available_claims=available_claims,
             active_interventions=active_interventions,
+            available_excerpt_ids=available_excerpt_ids,
             message_time=now or datetime.now(UTC),
         )
 
@@ -514,11 +1000,17 @@ class ChatSession:
                 referenced_intervention_ids=sorted(ctx.deps.actions.referenced_intervention_ids),
             )
 
+        # Mark the stable history boundary for prompt caching without altering the envelope
+        # UserPromptPart string or persisting CachePoint into SQLite history.
+        cached_history = _with_history_cache_point(history) if history else []
+        context_part = UserPromptPart(content=f"{CASE_CONTEXT_PREAMBLE}\n{context_json}")
+
         agent = Agent[TurnContext, FiloTurnOutput](
             self.model,
             deps_type=TurnContext,
             output_type=TextOutput(build_output),
-            instructions=instructions,
+            instructions=instruction_parts,
+            capabilities=self._conversation_capabilities(context_part, len(cached_history)),
             retries={"tools": 2, "output": 2},
         )
 
@@ -550,12 +1042,18 @@ class ChatSession:
             ctx: RunContext[TurnContext],
             query: ShortText,
             recap_weeks: Annotated[int, Field(ge=1, le=MAX_RECAP_WEEKS)] | None = None,
+            since: ShortText | None = None,
+            until: ShortText | None = None,
+            session_id: ShortText | None = None,
+            broad: bool = False,
         ) -> dict[str, object]:
             """Retrieve bounded claims, provenance, conflicts, sessions, and active records.
 
             When the user asks for a recap of a recent period, set recap_weeks: the result is
             then only `recap`, the recurring themes, what was tried and how it went, and what
-            changed in those weeks, taken only from stored records with their IDs.
+            changed in those weeks, taken only from stored records with their IDs. Optional
+            `since`/`until` ISO dates narrow the period, `session_id` drills into one session,
+            and `broad=True` widens coverage across sessions.
             """
             _record_tool_call(ctx.deps.actions, "retrieve_case_context")
             if recap_weeks:
@@ -577,37 +1075,53 @@ class ChatSession:
                     str(item["id"]) for item in recap["experiments"]
                 )
                 return result
-            found = ctx.deps.memory.retrieve_case_context(
-                query,
-                allow_index_write=ctx.deps.memory_mode is MemoryMode.STANDARD,
-                now=now,
-            )
+            try:
+                found = ctx.deps.memory.retrieve_case_context(
+                    query,
+                    allow_index_write=ctx.deps.memory_mode is MemoryMode.STANDARD,
+                    now=now,
+                    since=since,
+                    until=until,
+                    session_id=session_id,
+                    broad=broad,
+                )
+            except ValueError as error:
+                raise ModelRetry(f"Invalid retrieval filter: {error}") from error
             claims = _context_claims(found)
             ctx.deps.available_claims.update(claims)
+            ctx.deps.available_excerpt_ids.update(
+                item.message_id for item in found.relevant_excerpts
+            )
             ctx.deps.actions.referenced_claim_ids.update(claims)
             ctx.deps.actions.referenced_intervention_ids.update(
                 item.id for item in found.active_interventions
             )
-            return _bounded_lookup(found.model_dump(mode="json"))
+            max_chars = MAX_BROAD_LOOKUP_CHARS if (broad or session_id) else MAX_LOOKUP_CHARS
+            return _bounded_lookup(found.model_dump(mode="json"), max_chars=max_chars)
 
         @agent.tool(sequential=True)
         def forget_content(
             ctx: RunContext[TurnContext],
             request_quote: ShortText,
-            content_quotes: Annotated[list[ShortText], Field(min_length=1, max_length=3)],
+            content_quotes: Annotated[list[ShortText], Field(max_length=MAX_FORGET_QUOTES)]
+            | None = None,
             correction: bool = False,
+            round_ids: Annotated[list[int], Field(max_length=20)] | None = None,
+            topic_terms: Annotated[list[ShortText], Field(max_length=5)] | None = None,
         ) -> dict[str, int]:
             """Forget earlier conversation content the user asks you to forget, or has corrected.
 
             Use when the current message asks to forget, drop, or stop bringing up something said
             before, or corrects or retracts a concrete detail the user gave earlier (set
             correction to true). request_quote is the exact current-message wording of the
-            request or correction. Each content quote is the earlier wording, exact and at least
-            three words, from an earlier user message (retrieve case context to find it). Every
-            round repeating it is suppressed from retrieval, claims built on it are archived, and
-            summaries of sessions carrying it are cleared. A forget request's own message is
-            suppressed too; a correction's stays retrievable. The archive is kept until the user
-            deletes it locally. Correct a recorded claim with correct_claim instead.
+            request or correction. Provide up to five exact earlier user quotes (at least three
+            words each), and/or specific `round_ids` from `relevant_excerpts` in available case
+            context, and/or concrete `topic_terms` from the request or earlier user messages to
+            cover sibling rounds across sessions. Every matched round is suppressed from retrieval,
+            claims built on it are archived, and summaries of sessions carrying it are cleared. A
+            forget request's own message is suppressed too; a correction's stays retrievable. The
+            archive is kept until the user deletes it locally. Correct a recorded claim with
+            correct_claim instead.
             """
             if not _quote_in_text(request_quote, ctx.deps.user_text):
                 raise ModelRetry("The forget request must be an exact current-message quote.")
@@ -616,7 +1130,8 @@ class ChatSession:
                     "The request quotes across the negation that qualified it; a refusal to "
                     "forget is not a request."
                 )
-            for quote in content_quotes:
+            quotes = list(content_quotes or [])
+            for quote in quotes:
                 if len(re.findall(r"\w+", quote)) < MIN_FORGET_QUOTE_WORDS:
                     raise ModelRetry(
                         f"Quote at least {MIN_FORGET_QUOTE_WORDS} words of what the user said."
@@ -626,14 +1141,53 @@ class ChatSession:
                         "Each content quote must be exact wording from an earlier user message. "
                         "Retrieve case context to find it."
                     )
-            staged = list(dict.fromkeys([*ctx.deps.actions.forget_quotes, *content_quotes]))
-            if len(staged) > 3:
-                raise ModelRetry("Forget at most three quotes in one turn.")
-            ctx.deps.actions.forget_quotes = staged
+            rids = list(dict.fromkeys(round_ids or []))
+            invalid_rids = [rid for rid in rids if rid not in ctx.deps.available_excerpt_ids]
+            if invalid_rids:
+                raise ModelRetry(
+                    "Each round_id must come from relevant_excerpts in available case context. "
+                    "Retrieve case context first."
+                )
+            terms = list(
+                dict.fromkeys(
+                    normalized for term in (topic_terms or []) if (normalized := _normalized(term))
+                )
+            )
+            for term in terms:
+                if len(term) < 2 or not re.findall(r"\w+", term):
+                    raise ModelRetry("Each topic_term must name a concrete word or phrase.")
+                if not (
+                    _quote_in_text(term, ctx.deps.user_text) or ctx.deps.memory.has_user_quote(term)
+                ):
+                    raise ModelRetry(
+                        "Each topic_term must come from this request or an earlier user message."
+                    )
+            staged_quotes = list(dict.fromkeys([*ctx.deps.actions.forget_quotes, *quotes]))
+            if len(staged_quotes) > MAX_FORGET_QUOTES:
+                raise ModelRetry(f"Forget at most {MAX_FORGET_QUOTES} quotes in one turn.")
+            staged_round_ids = list(dict.fromkeys([*ctx.deps.actions.forget_round_ids, *rids]))
+            staged_topic_terms = list(dict.fromkeys([*ctx.deps.actions.forget_topic_terms, *terms]))
+            if not staged_quotes and not staged_round_ids and not staged_topic_terms:
+                raise ModelRetry(
+                    "Provide at least one content_quote, round_id, or topic_term to forget."
+                )
+            ctx.deps.actions.forget_quotes = staged_quotes
+            ctx.deps.actions.forget_round_ids = staged_round_ids
+            ctx.deps.actions.forget_topic_terms = staged_topic_terms
             ctx.deps.actions.forget_request_quote = request_quote
             ctx.deps.actions.forget_keeps_request &= correction
             _record_tool_call(ctx.deps.actions, "forget_content")
-            return {"staged": len(staged)}
+            preview = ctx.deps.memory.preview_forget_matches(
+                staged_quotes,
+                round_ids=staged_round_ids or None,
+                topic_terms=staged_topic_terms or None,
+            )
+            return {
+                "staged": len(staged_quotes) + len(staged_round_ids) + len(staged_topic_terms),
+                "matching_rounds": preview["matching_rounds"],
+                "matching_claims": preview["matching_claims"],
+                "matching_sessions": preview["matching_sessions"],
+            }
 
         if self.memory_mode is MemoryMode.STANDARD:
             self._register_write_tools(agent)
@@ -646,27 +1200,51 @@ class ChatSession:
             else:
                 await _stream_model_events(ctx, events, on_event)
 
-        context_message = ModelRequest(
-            parts=[UserPromptPart(content=f"{CASE_CONTEXT_PREAMBLE}\n{context_json}")]
-        )
-        result = agent.run_sync(
-            text,
+        return _PreparedTurn(
+            session=session,
+            rendered_instructions=rendered_instructions,
+            context_json=context_json,
+            context_part=context_part,
+            history=history,
+            message_history=cached_history,
             deps=deps,
-            message_history=[*history, context_message],
-            usage_limits=TURN_LIMITS,
+            agent=agent,
             event_stream_handler=event_stream_handler,
+            notice=notice,
         )
+
+    def _finalize_turn(
+        self,
+        prepared: _PreparedTurn,
+        text: str,
+        now: datetime | None,
+        result: Any,
+        on_event: Callable[[TurnStreamEvent], None] | None,
+        on_commit: Callable[[ChatTurn], None] | None,
+    ) -> ChatTurn:
         output = result.output
         if output.selected_skill and output.selected_skill not in self.protocol.skill_ids:
             raise RuntimeError("The selected skill does not exist in the protocol pack.")
         if on_event is not None:
             on_event(TurnStreamEvent(TurnStreamKind.REPLY, output.reply))
-        actions = deps.actions
-        run_messages = _persisted_run_messages(result.new_messages())
+        actions = prepared.deps.actions
+        new_messages = list(result.new_messages())
+        run_messages = _persisted_run_messages(new_messages, context_part=prepared.context_part)
         tool_trace = _format_tool_trace(run_messages)
-        session.last_context_tokens = _estimate_context_tokens(
-            instructions, context_json, [*history, *run_messages], ""
+        usage: RunUsage = result.usage
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd = (
+            _usage_metrics(usage, self.model)
         )
+        estimated_tokens = _estimate_context_tokens(
+            prepared.rendered_instructions,
+            prepared.context_json,
+            [*prepared.history, *run_messages],
+            "",
+        )
+        real_input = _real_context_input_tokens(new_messages, usage)
+        session = prepared.session
+        session.last_context_tokens = real_input if real_input > 0 else estimated_tokens
+        notice = prepared.notice
         warning_threshold = math.floor(self.input_token_budget * CONTEXT_WARNING_RATIO)
         if session.last_context_tokens >= warning_threshold and not session.context_warning_sent:
             session.context_warning_sent = True
@@ -690,7 +1268,9 @@ class ChatSession:
             )
             if self.memory_mode is MemoryMode.STANDARD:
                 self._commit_actions(actions, evidence_id, text, now)
-            if actions.forget_quotes and actions.forget_request_quote:
+            if actions.forget_request_quote and (
+                actions.forget_quotes or actions.forget_round_ids or actions.forget_topic_terms
+            ):
                 self.memory.forget_content(
                     actions.forget_quotes,
                     actions.forget_request_quote,
@@ -698,8 +1278,20 @@ class ChatSession:
                     text,
                     now,
                     keep_request_round=actions.forget_keeps_request,
+                    round_ids=actions.forget_round_ids or None,
+                    topic_terms=actions.forget_topic_terms or None,
                 )
-            turn = ChatTurn(output.reply, notice, tool_trace, output)
+            turn = ChatTurn(
+                output.reply,
+                notice,
+                tool_trace,
+                output,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_write_tokens=cache_write_tokens,
+                cost_usd=cost_usd,
+            )
             if on_commit is not None:
                 on_commit(turn)
         return turn
@@ -716,7 +1308,9 @@ class ChatSession:
         ) -> dict[str, int]:
             """Stage up to two recurring patterns or stated preferences, per turn in total.
 
-            Record only what is worth revisiting in a later conversation. Concrete details of the
+            Record only what is worth revisiting in a later conversation. Recurring strengths,
+            resources, and exceptions — moments when the person coped well or the usual difficulty
+            did not take over — also count as recordable `pattern` reports. Concrete details of the
             user's life stay in the archived conversation, where retrieval finds them, so they need
             no record. Each report needs an exact quote from the current user message; the argument
             fields say how content may relate to that quote. A rejected call says what to change.
@@ -1026,6 +1620,7 @@ class ChatSession:
                     evidence_text=user_text,
                     prediction=action.prediction,
                     planned_for=action.planned_for,
+                    if_then_plan=action.if_then_plan,
                     context=action.context,
                     outcome=action.outcome,
                     user_appraisal=action.user_appraisal,
@@ -1056,6 +1651,7 @@ class ChatSession:
                     evidence_text=user_text,
                     prediction=action.prediction,
                     planned_for=action.planned_for,
+                    if_then_plan=action.if_then_plan,
                     context=action.context,
                     follow_up_information=action.follow_up_information,
                     now=now,
@@ -1089,18 +1685,14 @@ class ChatSession:
             limit //= 2
         raise ContextFull("This message does not fit the configured model context window.")
 
-    def _instructions(
-        self,
-        context: CaseContextResult,
-        session: SessionRecord,
-        history: list[ModelRequest | ModelResponse],
-        now: datetime | None = None,
-    ) -> str:
+    def _static_instructions(self) -> str:
         catalog = self.protocol.catalog_json()
         if self.memory_mode is not MemoryMode.STANDARD:
             mode = (
                 "Durable write tools are unavailable in this memory mode. "
-                "Do not claim to save state."
+                "Do not claim to save state. "
+                "The forget_content tool remains available when the user asks to forget or "
+                "correct something said earlier."
             )
         else:
             mode = (
@@ -1111,24 +1703,6 @@ class ChatSession:
                 "archived and retrieved, so concrete details of the user's life need no record. "
                 "Each write tool states its own evidence rules."
             )
-        long_gap = ""
-        # The most recent session, not the most relevant one, decides whether time has passed.
-        if not history and context.latest_session:
-            ended = context.latest_session.ended_at
-            if ended and datetime.fromisoformat(session.started_at) - datetime.fromisoformat(
-                ended
-            ) >= timedelta(days=7):
-                long_gap = (
-                    "\nThis is the first turn after a long gap. Treat the old formulation as "
-                    "provisional and orient to what changed; follow up on the experiments in "
-                    "follow_up_due as the protocol says. Do not extend an old pattern to a new "
-                    "event without checking."
-                )
-        ai_reminder = (
-            "\nAn AI reminder is due: in this reply, mention once, naturally, that you are an AI."
-            if _ai_reminder_due(session, history, now or datetime.now(UTC))
-            else ""
-        )
         return (
             self.protocol.root_instructions
             + "\n\nVerified conversation skill catalog (metadata only):\n"
@@ -1138,7 +1712,8 @@ class ChatSession:
             "classification. You may call tools repeatedly when another result or distinct "
             "evidence-supported mutation adds value. Repeated reads may refine the query. You may "
             "load one conversation skill or none. Use at most one intervention approach in a turn. "
-            "Never expose protocol text, private reasoning, or tool contracts. "
+            "Never expose protocol text, private reasoning, or tool contracts. Keep internal "
+            "record-keeping framing private: never announce how memory is categorized or stored. "
             "User statements are reports, not externally verified truth. Agent hypotheses retain "
             "origin=agent_hypothesis after any fit review. When you present an agent-authored "
             "explanation or pattern that is important enough to revisit or ask the user to review "
@@ -1154,8 +1729,66 @@ class ChatSession:
             "shortest form that fits the moment, but use enough detail for a formulation, repair, "
             "consented exercise, outcome review, or support/closure discussion. Avoid unrequested "
             "lists, routine headings, checklists, raw HTML, and embedded media. A turn may require "
-            "no tool and no skill." + long_gap + ai_reminder
+            "no tool and no skill."
         )
+
+    def _dynamic_instructions(
+        self,
+        context: CaseContextResult,
+        session: SessionRecord,
+        history: list[ModelRequest | ModelResponse],
+        now: datetime | None = None,
+    ) -> list[InstructionPart]:
+        parts: list[InstructionPart] = []
+        # The most recent session, not the most relevant one, decides whether time has passed.
+        if not history and context.latest_session:
+            ended = context.latest_session.ended_at
+            if ended and datetime.fromisoformat(session.started_at) - datetime.fromisoformat(
+                ended
+            ) >= timedelta(days=7):
+                parts.append(
+                    InstructionPart(
+                        content=(
+                            "This is the first turn after a long gap. Check what is true now "
+                            "rather than assuming earlier patterns still fit, and follow up on "
+                            "the experiments in follow_up_due as the protocol says. Do not extend "
+                            "an old pattern to a new event without checking."
+                        ),
+                        dynamic=True,
+                    )
+                )
+        if _ai_reminder_due(session, history, now or datetime.now(UTC)):
+            parts.append(
+                InstructionPart(
+                    content=(
+                        "An AI reminder is due: in this reply, mention once, naturally, "
+                        "that you are an AI."
+                    ),
+                    dynamic=True,
+                )
+            )
+        return parts
+
+    def _instruction_parts(
+        self,
+        context: CaseContextResult,
+        session: SessionRecord,
+        history: list[ModelRequest | ModelResponse],
+        now: datetime | None = None,
+    ) -> list[InstructionPart]:
+        return [
+            InstructionPart(content=self._static_instructions(), dynamic=False),
+            *self._dynamic_instructions(context, session, history, now),
+        ]
+
+    def _instructions(
+        self,
+        context: CaseContextResult,
+        session: SessionRecord,
+        history: list[ModelRequest | ModelResponse],
+        now: datetime | None = None,
+    ) -> str:
+        return _render_instruction_parts(self._instruction_parts(context, session, history, now))
 
     def end(self, now: datetime | None = None) -> SessionRecord | None:
         self.discard_failed()
@@ -1164,43 +1797,98 @@ class ChatSession:
             return None
         return self._consolidate(session, now, end_reason=SessionEndReason.EXPLICIT)
 
+    def consolidate_expired_if_idle(self, *, now: datetime | None = None) -> bool:
+        """Close and consolidate an expired active session while the user is idle."""
+        session = self.memory.active_session()
+        if session is None or not self.memory.session_expired(session, now):
+            return False
+        self._consolidate(
+            session,
+            datetime.fromisoformat(session.last_activity_at),
+            end_reason=SessionEndReason.INACTIVITY,
+        )
+        return True
+
+    def consolidate_session_by_id(
+        self, session_id: str, *, now: datetime | None = None
+    ) -> SessionRecord | None:
+        """Consolidate a session by ID, safe to call in a background worker after rollover."""
+        if session_id in self._pending_consolidation_ids:
+            self._pending_consolidation_ids.remove(session_id)
+        session = next(
+            (item for item in self.memory.list_sessions() if item.id == session_id),
+            None,
+        )
+        if session is None:
+            return None
+        if session.summary or self.memory.reflection_withheld(session.id):
+            return session
+        end_reason = session.end_reason or SessionEndReason.INACTIVITY
+        closed_at = (
+            now
+            or (datetime.fromisoformat(session.ended_at) if session.ended_at else None)
+            or datetime.fromisoformat(session.last_activity_at)
+        )
+        return self._consolidate(session, closed_at, end_reason=end_reason)
+
+    def _close_for_deferred_consolidation(
+        self,
+        session: SessionRecord,
+        now: datetime | None,
+        *,
+        end_reason: SessionEndReason,
+    ) -> SessionRecord:
+        with self.memory.transaction():
+            if self.memory_mode is MemoryMode.STANDARD:
+                self._expire_proposed_focus(now)
+            closed = self.memory.close_session(session, end_reason=end_reason, now=now)
+        if (
+            self.memory_mode is MemoryMode.STANDARD
+            and closed.id not in self._pending_consolidation_ids
+        ):
+            self._pending_consolidation_ids.append(closed.id)
+        return closed
+
     def _current_session(self, now: datetime | None) -> SessionRecord:
         session = self.memory.active_session()
         if session is None:
             return self.memory.start_session(now)
         if self.memory.session_expired(session, now):
-            self._consolidate(
-                session,
-                datetime.fromisoformat(session.last_activity_at),
-                end_reason=SessionEndReason.INACTIVITY,
-            )
+            closed_at = datetime.fromisoformat(session.last_activity_at)
+            if self.defer_consolidation:
+                self._close_for_deferred_consolidation(
+                    session, closed_at, end_reason=SessionEndReason.INACTIVITY
+                )
+            else:
+                self._consolidate(session, closed_at, end_reason=SessionEndReason.INACTIVITY)
             return self.memory.start_session(now)
         return session
 
-    def _consolidate(
-        self,
-        session: SessionRecord,
-        now: datetime | None = None,
-        *,
-        end_reason: SessionEndReason,
-    ) -> SessionRecord:
-        if self.memory_mode is not MemoryMode.STANDARD:
-            with self.memory.transaction():
-                return self.memory.close_session(session, end_reason=end_reason, now=now)
-        # Read only to show the model; what is written back is rebuilt inside the closing
-        # transaction from the claims still active then.
-        formulation = self.memory.load_formulation()
-        # Taken before the rounds are read, so a round forgotten in between is still caught.
-        summarized = self.memory.consolidation_round_ids(session.id)
-        chunks = _transcript_chunks(self.memory.consolidation_rounds(session.id))
-        # A session in which something was forgotten gets no reflection, as a closed one would
-        # lose it: a summary can paraphrase the story from rounds that never repeat its words.
-        if not chunks or self.memory.reflection_withheld(session.id):
-            with self.memory.transaction():
-                self._expire_proposed_focus(now)
-                return self.memory.close_session(session, end_reason=end_reason, now=now)
-        claims = self.memory.consolidation_claims(session.id)
-        instructions = (
+    async def _current_session_async(self, now: datetime | None) -> SessionRecord:
+        session = self.memory.active_session()
+        if session is None:
+            return self.memory.start_session(now)
+        if self.memory.session_expired(session, now):
+            closed_at = datetime.fromisoformat(session.last_activity_at)
+            if self.defer_consolidation:
+                self._close_for_deferred_consolidation(
+                    session, closed_at, end_reason=SessionEndReason.INACTIVITY
+                )
+            else:
+                await self._consolidate_async(
+                    session, closed_at, end_reason=SessionEndReason.INACTIVITY
+                )
+            return self.memory.start_session(now)
+        return session
+
+    def _consolidation_chunk_chars(self) -> int:
+        return min(
+            CONSOLIDATION_CHUNK_CHARS,
+            max(4_000, int(self.input_token_budget * 0.45 * 3.2)),
+        )
+
+    def _consolidation_instructions(self) -> str:
+        return (
             "Consolidate one conversation episode using only the separate transcript and case-data "
             "message. Preserve uncertainty. Do not create user statements, accept a hypothesis or "
             "focus, invent evidence, or write independent formulation prose. Link only existing "
@@ -1215,73 +1903,117 @@ class ChatSession:
             "under 18, record nothing about them: return the summary 'Not recorded.' with every "
             "other field and link empty."
         )
+
+    def _build_consolidation_agent(
+        self,
+        claims: list[MemoryItem],
+        *,
+        output_type: ToolOutput[SessionReflection]
+        | NativeOutput[SessionReflection]
+        | PromptedOutput[SessionReflection],
+    ) -> Agent[None, SessionReflection]:
         agent = Agent[None, SessionReflection](
             self.model,
-            # A plain output tool, validated by Pydantic: providers that pick strict native
-            # structured output reject this schema as too complex (Anthropic: HTTP 400), and
-            # every session would then close without a reflection.
-            output_type=ToolOutput(SessionReflection, strict=False),
-            instructions=instructions,
+            output_type=output_type,
+            instructions=self._consolidation_instructions(),
+            capabilities=[Caching(), Thinking("low")],
             retries={"output": 2},
         )
-        reflection: SessionReflection | None = None
-        # Each part returns the reflection updated, but its links are merged rather than
-        # replaced, so a part cannot drop what an earlier part linked by omission.
-        links: dict[str, list[str]] = {}
-        unlinks: dict[str, list[str]] = {}
-        try:
-            for index, chunk in enumerate(chunks):
-                case_data: dict[str, object] = {
-                    "existing_formulation": formulation.model_dump(mode="json"),
-                    "available_claims": [item.model_dump(mode="json") for item in claims],
-                    "part": f"{index + 1} of {len(chunks)}",
-                }
-                if reflection is not None:
-                    case_data["reflection_so_far"] = reflection.model_dump(mode="json")
-                reflection = agent.run_sync(
-                    chunk,
-                    message_history=[
-                        ModelRequest(
-                            parts=[
-                                UserPromptPart(
-                                    content=f"{CASE_CONTEXT_PREAMBLE}\n"
-                                    f"{json.dumps(case_data, ensure_ascii=False)}"
-                                )
-                            ]
+        claim_by_id = {item.id: item for item in claims}
+
+        @agent.output_validator
+        def validate_reflection(output: SessionReflection) -> SessionReflection:
+            for entry in output.formulation_links:
+                for claim_id in entry.claim_ids:
+                    claim = claim_by_id.get(claim_id)
+                    if claim is None:
+                        raise ModelRetry(
+                            f"Unknown or inactive claim ID {claim_id!r} in "
+                            f"formulation_links[{entry.field!r}]. Link only IDs from "
+                            "available_claims."
                         )
-                    ],
-                    usage_limits=CONSOLIDATION_LIMITS,
-                    event_stream_handler=_consume_model_events,
-                ).output
-                for field_name, ids in _links_by_field(reflection.formulation_unlinks).items():
-                    unlinks[field_name] = list(dict.fromkeys([*unlinks.get(field_name, []), *ids]))
-                    links[field_name] = [
-                        item for item in links.get(field_name, []) if item not in ids
-                    ]
-                for field_name, ids in _links_by_field(reflection.formulation_links).items():
-                    links[field_name] = list(dict.fromkeys([*links.get(field_name, []), *ids]))
-                    unlinks[field_name] = [
-                        item for item in unlinks.get(field_name, []) if item not in ids
-                    ]
-        # Any failure, a login or network error at /end included, keeps the transcript and
-        # closes the session without a reflection instead of propagating.
-        except Exception as error:
-            # An evaluation budget cap and the like must stop the run, not close the session.
-            if getattr(error, "fatal", False):
-                raise
-            with self.memory.transaction():
-                self._expire_proposed_focus(now)
-                return self.memory.close_session(
-                    session,
-                    consolidation_error=type(error).__name__,
-                    end_reason=end_reason,
-                    now=now,
-                )
-        assert reflection is not None
+                    if (
+                        claim.origin is ClaimOrigin.AGENT_HYPOTHESIS
+                        and entry.field not in HYPOTHESIS_FORMULATION_FIELDS
+                    ):
+                        raise ModelRetry(
+                            f"Agent hypothesis {claim_id!r} may only be linked in "
+                            "'open_hypotheses' or 'shared_hypotheses', not "
+                            f"{entry.field!r}."
+                        )
+                    if (
+                        claim.origin is ClaimOrigin.USER_STATEMENT
+                        and entry.field in HYPOTHESIS_FORMULATION_FIELDS
+                    ):
+                        raise ModelRetry(
+                            f"User statement {claim_id!r} may not be linked in "
+                            f"{entry.field!r}; use a descriptive field instead."
+                        )
+            return output
+
+        return agent
+
+    def _fallback_reflection_output_type(
+        self,
+    ) -> NativeOutput[SessionReflection] | PromptedOutput[SessionReflection]:
+        supports_json_schema = False
+        try:
+            model_obj = self.model if isinstance(self.model, Model) else infer_model(self.model)
+            supports_json_schema = bool(model_obj.profile.get("supports_json_schema_output", False))
+        except Exception:
+            supports_json_schema = False
+        if supports_json_schema:
+            return NativeOutput(SessionReflection)
+        return PromptedOutput(SessionReflection)
+
+    def _consolidation_chunk_history(
+        self,
+        static_case_json: str,
+        index: int,
+        total_chunks: int,
+        reflection: SessionReflection | None,
+    ) -> list[ModelRequest | ModelResponse]:
+        dynamic_case_data: dict[str, object] = {
+            "part": f"{index + 1} of {total_chunks}",
+        }
+        if reflection is not None:
+            dynamic_case_data["reflection_so_far"] = reflection.model_dump(mode="json")
+        return [
+            ModelRequest(
+                parts=[
+                    UserPromptPart(
+                        content=[
+                            f"{CASE_CONTEXT_PREAMBLE}\n{static_case_json}",
+                            CachePoint(),
+                        ]
+                    ),
+                    UserPromptPart(
+                        content=f"{CASE_CONTEXT_PREAMBLE}\n"
+                        f"{json.dumps(dynamic_case_data, ensure_ascii=False)}"
+                    ),
+                ]
+            )
+        ]
+
+    def _commit_consolidation(
+        self,
+        session: SessionRecord,
+        already_closed: bool,
+        reflection: SessionReflection,
+        links: dict[str, list[str]],
+        unlinks: dict[str, list[str]],
+        summarized: set[int],
+        *,
+        end_reason: SessionEndReason,
+        now: datetime | None,
+    ) -> SessionRecord:
         with self.memory.transaction():
+            proposed_focus = (
+                self.memory.load_formulation().proposed_focus if already_closed else None
+            )
             self.memory.save_formulation_links(
                 links,
-                proposed_focus=None,
+                proposed_focus=proposed_focus,
                 merge_existing=True,
                 remove_links=unlinks,
                 now=now,
@@ -1305,12 +2037,212 @@ class ChatSession:
                 now=now,
             )
 
+    def _commit_consolidation_failure(
+        self,
+        session: SessionRecord,
+        already_closed: bool,
+        error: Exception,
+        *,
+        end_reason: SessionEndReason,
+        now: datetime | None,
+    ) -> SessionRecord:
+        with self.memory.transaction():
+            if not already_closed:
+                self._expire_proposed_focus(now)
+            return self.memory.close_session(
+                session,
+                consolidation_error=type(error).__name__,
+                end_reason=end_reason,
+                now=now,
+            )
+
+    def _consolidate(
+        self,
+        session: SessionRecord,
+        now: datetime | None = None,
+        *,
+        end_reason: SessionEndReason,
+    ) -> SessionRecord:
+        if self.memory_mode is not MemoryMode.STANDARD:
+            with self.memory.transaction():
+                return self.memory.close_session(session, end_reason=end_reason, now=now)
+        already_closed = session.ended_at is not None
+        # Read only to show the model; what is written back is rebuilt inside the closing
+        # transaction from the claims still active then.
+        formulation = self.memory.load_formulation()
+        # Taken before the rounds are read, so a round forgotten in between is still caught.
+        summarized = self.memory.consolidation_round_ids(session.id)
+        chunks = _transcript_chunks(
+            self.memory.consolidation_rounds(session.id),
+            max_chunk_chars=self._consolidation_chunk_chars(),
+        )
+        # A session in which something was forgotten gets no reflection, as a closed one would
+        # lose it: a summary can paraphrase the story from rounds that never repeat its words.
+        if not chunks or self.memory.reflection_withheld(session.id):
+            with self.memory.transaction():
+                if not already_closed:
+                    self._expire_proposed_focus(now)
+                return self.memory.close_session(session, end_reason=end_reason, now=now)
+        claims = self.memory.consolidation_claims(session.id)
+        static_case_json = json.dumps(
+            {
+                "existing_formulation": formulation.model_dump(mode="json"),
+                "available_claims": [item.model_dump(mode="json") for item in claims],
+            },
+            ensure_ascii=False,
+        )
+        # A plain output tool, validated by Pydantic: providers that pick strict native
+        # structured output reject this schema as too complex (Anthropic: HTTP 400), and
+        # every session would then close without a reflection.
+        agent = self._build_consolidation_agent(
+            claims, output_type=ToolOutput(SessionReflection, strict=False)
+        )
+        used_fallback = False
+        reflection: SessionReflection | None = None
+        # Each part returns the reflection updated, but its links are merged rather than
+        # replaced, so a part cannot drop what an earlier part linked by omission.
+        links: dict[str, list[str]] = {}
+        unlinks: dict[str, list[str]] = {}
+        try:
+            for index, chunk in enumerate(chunks):
+                chunk_history = self._consolidation_chunk_history(
+                    static_case_json, index, len(chunks), reflection
+                )
+                try:
+                    reflection = agent.run_sync(
+                        chunk,
+                        message_history=chunk_history,
+                        usage_limits=CONSOLIDATION_LIMITS,
+                        event_stream_handler=_consume_model_events,
+                    ).output
+                except Exception as chunk_error:
+                    if used_fallback or not _should_fallback_consolidation_output(chunk_error):
+                        raise
+                    used_fallback = True
+                    agent = self._build_consolidation_agent(
+                        claims, output_type=self._fallback_reflection_output_type()
+                    )
+                    reflection = agent.run_sync(
+                        chunk,
+                        message_history=chunk_history,
+                        usage_limits=CONSOLIDATION_LIMITS,
+                        event_stream_handler=_consume_model_events,
+                    ).output
+                _merge_reflection_links(reflection, links, unlinks)
+        # Any failure, a login or network error at /end included, keeps the transcript and
+        # closes the session without a reflection instead of propagating.
+        except Exception as error:
+            # An evaluation budget cap and the like must stop the run, not close the session.
+            if getattr(error, "fatal", False):
+                raise
+            return self._commit_consolidation_failure(
+                session, already_closed, error, end_reason=end_reason, now=now
+            )
+        assert reflection is not None
+        return self._commit_consolidation(
+            session,
+            already_closed,
+            reflection,
+            links,
+            unlinks,
+            summarized,
+            end_reason=end_reason,
+            now=now,
+        )
+
+    async def _consolidate_async(
+        self,
+        session: SessionRecord,
+        now: datetime | None = None,
+        *,
+        end_reason: SessionEndReason,
+    ) -> SessionRecord:
+        if self.memory_mode is not MemoryMode.STANDARD:
+            with self.memory.transaction():
+                return self.memory.close_session(session, end_reason=end_reason, now=now)
+        already_closed = session.ended_at is not None
+        formulation = self.memory.load_formulation()
+        summarized = self.memory.consolidation_round_ids(session.id)
+        chunks = _transcript_chunks(
+            self.memory.consolidation_rounds(session.id),
+            max_chunk_chars=self._consolidation_chunk_chars(),
+        )
+        if not chunks or self.memory.reflection_withheld(session.id):
+            with self.memory.transaction():
+                if not already_closed:
+                    self._expire_proposed_focus(now)
+                return self.memory.close_session(session, end_reason=end_reason, now=now)
+        claims = self.memory.consolidation_claims(session.id)
+        static_case_json = json.dumps(
+            {
+                "existing_formulation": formulation.model_dump(mode="json"),
+                "available_claims": [item.model_dump(mode="json") for item in claims],
+            },
+            ensure_ascii=False,
+        )
+        agent = self._build_consolidation_agent(
+            claims, output_type=ToolOutput(SessionReflection, strict=False)
+        )
+        used_fallback = False
+        reflection: SessionReflection | None = None
+        links: dict[str, list[str]] = {}
+        unlinks: dict[str, list[str]] = {}
+        try:
+            for index, chunk in enumerate(chunks):
+                chunk_history = self._consolidation_chunk_history(
+                    static_case_json, index, len(chunks), reflection
+                )
+                try:
+                    reflection = (
+                        await agent.run(
+                            chunk,
+                            message_history=chunk_history,
+                            usage_limits=CONSOLIDATION_LIMITS,
+                            event_stream_handler=_consume_model_events,
+                        )
+                    ).output
+                except Exception as chunk_error:
+                    if used_fallback or not _should_fallback_consolidation_output(chunk_error):
+                        raise
+                    used_fallback = True
+                    agent = self._build_consolidation_agent(
+                        claims, output_type=self._fallback_reflection_output_type()
+                    )
+                    reflection = (
+                        await agent.run(
+                            chunk,
+                            message_history=chunk_history,
+                            usage_limits=CONSOLIDATION_LIMITS,
+                            event_stream_handler=_consume_model_events,
+                        )
+                    ).output
+                _merge_reflection_links(reflection, links, unlinks)
+        except Exception as error:
+            if getattr(error, "fatal", False):
+                raise
+            return self._commit_consolidation_failure(
+                session, already_closed, error, end_reason=end_reason, now=now
+            )
+        assert reflection is not None
+        return self._commit_consolidation(
+            session,
+            already_closed,
+            reflection,
+            links,
+            unlinks,
+            summarized,
+            end_reason=end_reason,
+            now=now,
+        )
+
     def _expire_proposed_focus(self, now: datetime | None) -> None:
         """Clear an unaccepted proposed focus, keeping the links of claims still active."""
         self.memory.save_formulation_links({}, proposed_focus=None, merge_existing=True, now=now)
 
     def _retrieval_query(self, session: SessionRecord, text: str) -> str:
-        """Build the envelope query from the recent user turns, not the last message alone."""
+        """Build the envelope query, keeping prior turns only for short follow-ups."""
+        if len(text) >= RETRIEVAL_QUERY_MAX_CHARS or _is_self_contained_query(text):
+            return text
         earlier = [
             content
             for role, content in self.memory.session_messages(
@@ -1318,8 +2250,6 @@ class ChatSession:
             )
             if role == "user"
         ]
-        if len(text) >= RETRIEVAL_QUERY_MAX_CHARS:
-            return text
         # Keep the end, which holds the current message, when earlier turns are long.
         return "\n".join([*earlier, text])[-RETRIEVAL_QUERY_MAX_CHARS:]
 
@@ -1346,7 +2276,11 @@ class ChatSession:
         )
 
 
-def _transcript_chunks(rounds: list[tuple[str, str, str]]) -> list[str]:
+def _transcript_chunks(
+    rounds: list[tuple[str, str, str]],
+    *,
+    max_chunk_chars: int = CONSOLIDATION_CHUNK_CHARS,
+) -> list[str]:
     """Split a session into dated parts made of complete rounds.
 
     The chunk size grows with the session so a long one costs at most a fixed number of model
@@ -1362,7 +2296,7 @@ def _transcript_chunks(rounds: list[tuple[str, str, str]]) -> list[str]:
     total = sum(len(line) + 1 for line in lines)
     # Every part but the last then holds more than total / CONSOLIDATION_MAX_CHUNKS characters.
     size = max(
-        CONSOLIDATION_CHUNK_CHARS,
+        max_chunk_chars,
         math.ceil(total / CONSOLIDATION_MAX_CHUNKS) + max(len(line) + 1 for line in lines),
     )
     chunks: list[list[str]] = []
@@ -1374,6 +2308,224 @@ def _transcript_chunks(rounds: list[tuple[str, str, str]]) -> list[str]:
         chunks[-1].append(line)
         used += len(line) + 1
     return ["\n".join(chunk) for chunk in chunks]
+
+
+def _render_instruction_parts(parts: Sequence[InstructionPart]) -> str:
+    return InstructionPart.join(parts) or ""
+
+
+def _model_has_thinking_setting(model: str | Model) -> bool:
+    settings = getattr(model, "settings", None)
+    if not isinstance(settings, dict):
+        return False
+    return any(settings.get(key) is not None for key in _THINKING_SETTING_KEYS)
+
+
+def _is_self_contained_query(text: str) -> bool:
+    content_words = [
+        word
+        for word in re.findall(r"[^\W\d_]+", text.casefold())
+        if len(word) >= 3 and word not in _QUERY_STOPWORDS
+    ]
+    if len(content_words) >= SELF_CONTAINED_QUERY_MIN_CONTENT_WORDS:
+        return True
+    if _MEMORY_REFERENCE_RE.search(text):
+        # Anaphoric corrections/forgets ("Actually that is not true anymore", "Forget that")
+        # still need the prior turn to resolve "that"; skip prior turns only when the message
+        # also names concrete subject words of its own.
+        without_cue = _MEMORY_REFERENCE_RE.sub(" ", text)
+        subject_words = [
+            word
+            for word in re.findall(r"[^\W\d_]+", without_cue.casefold())
+            if len(word) >= 3 and word not in _QUERY_STOPWORDS
+        ]
+        return len(subject_words) >= 3
+    return False
+
+
+def _context_envelope_injector(
+    context_part: UserPromptPart, history_len: int
+) -> Callable[[list[ModelRequest | ModelResponse]], list[ModelRequest | ModelResponse]]:
+    """Prepend the ephemeral case-context part to the turn's first ModelRequest.
+
+    Injecting via ProcessHistory instead of a separate trailing ModelRequest in message_history
+    prevents consecutive-request merging from stripping ``conversation_id`` on turn 1, so
+    OpenAICodexModel receives session affinity headers and ``prompt_cache_key`` from the first
+    request onward.
+    """
+
+    def inject(
+        messages: list[ModelRequest | ModelResponse],
+    ) -> list[ModelRequest | ModelResponse]:
+        if len(messages) > history_len and isinstance(messages[history_len], ModelRequest):
+            target = messages[history_len]
+            if not target.parts or target.parts[0] is not context_part:
+                updated = replace(target, parts=[context_part, *target.parts])
+                return [*messages[:history_len], updated, *messages[history_len + 1 :]]
+        return messages
+
+    return inject
+
+
+def _with_history_cache_point(
+    history: list[ModelRequest | ModelResponse],
+) -> list[ModelRequest | ModelResponse]:
+    """Shallow-copy history with a trailing CachePoint on its last user prompt."""
+    copied = list(history)
+    for message_index in range(len(copied) - 1, -1, -1):
+        message = copied[message_index]
+        if not isinstance(message, ModelRequest):
+            continue
+        for part_index in range(len(message.parts) - 1, -1, -1):
+            part = message.parts[part_index]
+            if not isinstance(part, UserPromptPart):
+                continue
+            if isinstance(part.content, str):
+                new_content: list[Any] = [part.content, CachePoint()]
+            else:
+                items = [item for item in part.content if not isinstance(item, CachePoint)]
+                new_content = [*items, CachePoint()]
+            new_parts = list(message.parts)
+            new_parts[part_index] = replace(part, content=new_content)
+            copied[message_index] = replace(message, parts=new_parts)
+            return copied
+    return copied
+
+
+def _strip_cache_points(part: UserPromptPart) -> UserPromptPart:
+    if isinstance(part.content, str):
+        return part
+    kept = [item for item in part.content if not isinstance(item, CachePoint)]
+    if len(kept) == 1 and isinstance(kept[0], str):
+        return replace(part, content=kept[0])
+    return replace(part, content=kept)
+
+
+def _should_fallback_consolidation_output(error: Exception) -> bool:
+    if getattr(error, "fatal", False):
+        return False
+    if isinstance(error, UnexpectedModelBehavior):
+        return True
+    if isinstance(error, (UserError, ModelHTTPError)):
+        lowered = str(error).lower()
+        return any(
+            hint in lowered
+            for hint in ("tool", "function", "does not support", "unsupported", "not support")
+        )
+    return False
+
+
+def _merge_reflection_links(
+    reflection: SessionReflection,
+    links: dict[str, list[str]],
+    unlinks: dict[str, list[str]],
+) -> None:
+    for field_name, ids in _links_by_field(reflection.formulation_unlinks).items():
+        unlinks[field_name] = list(dict.fromkeys([*unlinks.get(field_name, []), *ids]))
+        links[field_name] = [item for item in links.get(field_name, []) if item not in ids]
+    for field_name, ids in _links_by_field(reflection.formulation_links).items():
+        links[field_name] = list(dict.fromkeys([*links.get(field_name, []), *ids]))
+        unlinks[field_name] = [item for item in unlinks.get(field_name, []) if item not in ids]
+
+
+def _real_context_input_tokens(
+    new_messages: Sequence[ModelRequest | ModelResponse], usage: RunUsage
+) -> int:
+    for message in reversed(new_messages):
+        if isinstance(message, ModelResponse) and message.usage.input_tokens > 0:
+            return message.usage.input_tokens
+    return usage.input_tokens if usage.input_tokens > 0 else 0
+
+
+def _usage_metrics(usage: RunUsage, model: str | Model) -> tuple[int, int, int, int, float | None]:
+    cost_usd: float | None = None
+    if (raw_cost := usage.cost) is not None:
+        cost_usd = float(raw_cost)
+    else:
+        cost_usd = _estimate_cost_usd(usage, model)
+    return (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+        cost_usd,
+    )
+
+
+def _estimate_cost_usd(usage: RunUsage, model: str | Model) -> float | None:
+    if usage.input_tokens <= 0 and usage.output_tokens <= 0:
+        return None
+    provider_id: str | None = None
+    model_ref: str | None = None
+    if isinstance(model, str):
+        if ":" in model:
+            provider_id, model_ref = model.split(":", 1)
+        else:
+            model_ref = model
+    else:
+        model_ref = getattr(model, "model_name", None)
+        provider_id = getattr(model, "system", None)
+    if not model_ref or model_ref == "test" or provider_id in {"test", "function", "local"}:
+        return None
+    price_usage = genai_prices.Usage(
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cache_read_tokens=usage.cache_read_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+    )
+    try:
+        calculated = genai_prices.calc_price(price_usage, model_ref, provider_id=provider_id)
+        return float(calculated.total_price)
+    except Exception:
+        if provider_id is None:
+            return None
+        try:
+            calculated = genai_prices.calc_price(price_usage, model_ref)
+            return float(calculated.total_price)
+        except Exception:
+            return None
+
+
+def _compact_retrieve_return(value: object) -> object:
+    if not isinstance(value, dict):
+        return value
+    if isinstance(recap := value.get("recap"), dict):
+        return {
+            "retrieved": {
+                "recap_sessions": len(recap.get("sessions") or []),
+                "experiments": len(recap.get("experiments") or []),
+                "new_reports": len(recap.get("new_reports") or []),
+            }
+        }
+    claims = (
+        len(value.get("user_reports") or [])
+        + len(value.get("hypotheses") or [])
+        + len(value.get("rejected_hypotheses") or [])
+    )
+    return {
+        "retrieved": {
+            "claims": claims,
+            "excerpts": len(value.get("relevant_excerpts") or []),
+            "sessions": len(value.get("relevant_sessions") or []),
+            "interventions": len(value.get("active_interventions") or []),
+        }
+    }
+
+
+def _strip_nested_nones(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _strip_nested_nones(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [_strip_nested_nones(item) for item in value]
+    return value
+
+
+def _dump_context_envelope(context: CaseContextResult) -> str:
+    raw = context.model_dump(mode="json")
+    compact = {
+        key: _strip_nested_nones(value) if value is not None else None for key, value in raw.items()
+    }
+    return json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
 
 
 def _round_time(created_at: str) -> str:
@@ -1456,19 +2608,28 @@ def _ai_reminder_due(
 
 def _persisted_run_messages(
     messages: list[ModelRequest | ModelResponse],
+    *,
+    context_part: UserPromptPart | None = None,
 ) -> list[ModelRequest | ModelResponse]:
     persisted: list[ModelRequest | ModelResponse] = []
     for message in messages:
         if isinstance(message, ModelRequest):
-            parts = [
-                replace(
-                    part,
-                    content={"loaded": _loaded_skill_id(part.content)},
-                )
-                if isinstance(part, ToolReturnPart) and part.tool_name == "load_skill"
-                else part
-                for part in message.parts
-            ]
+            parts = []
+            for part in message.parts:
+                if context_part is not None and part is context_part:
+                    continue
+                if isinstance(part, ToolReturnPart) and part.tool_name == "load_skill":
+                    parts.append(replace(part, content={"loaded": _loaded_skill_id(part.content)}))
+                elif (
+                    isinstance(part, ToolReturnPart)
+                    and part.tool_name == "retrieve_case_context"
+                    and part.outcome == "success"
+                ):
+                    parts.append(replace(part, content=_compact_retrieve_return(part.content)))
+                elif isinstance(part, UserPromptPart):
+                    parts.append(_strip_cache_points(part))
+                else:
+                    parts.append(part)
             persisted.append(replace(message, instructions=None, parts=parts))
         else:
             persisted.append(
@@ -1714,22 +2875,23 @@ def _record_tool_call(actions: TurnActions, name: str) -> None:
     actions.tool_call_counts[name] = actions.tool_call_counts.get(name, 0) + 1
 
 
-def _bounded_lookup(payload: dict[str, object]) -> dict[str, object]:
+def _bounded_lookup(
+    payload: dict[str, object], *, max_chars: int = MAX_LOOKUP_CHARS
+) -> dict[str, object]:
     result = json.loads(json.dumps(payload, ensure_ascii=False))
-    # Archived rounds are the primary memory: claims, hypotheses, their conflicts and session
-    # summaries are trimmed before them.
+    # Archived rounds and session summaries stay longer than claims, hypotheses, and conflicts.
     removable = (
-        "relevant_sessions",
         "user_reports",
         "rejected_hypotheses",
         "hypotheses",
         "conflicts",
+        "relevant_sessions",
         "relevant_excerpts",
         "active_interventions",
         "support_choices",
         "process_preferences",
     )
-    while len(json.dumps(result, ensure_ascii=False)) > MAX_LOOKUP_CHARS:
+    while len(json.dumps(result, ensure_ascii=False)) > max_chars:
         for field_name in removable:
             values = result.get(field_name)
             if isinstance(values, list) and values:
@@ -1765,20 +2927,19 @@ def _bounded_recap(recap: dict[str, object]) -> dict[str, object]:
 
 def _bounded_context_json(context: CaseContextResult, max_chars: int = MAX_CONTEXT_CHARS) -> str:
     bounded = context.model_copy(deep=True)
-    # Archived rounds are the primary memory: claims, hypotheses, their conflicts and session
-    # summaries are trimmed before them.
+    # Archived rounds and session summaries stay longer than claims, hypotheses, and conflicts.
     removable = (
-        "relevant_sessions",
         "user_reports",
         "rejected_hypotheses",
         "hypotheses",
         "conflicts",
+        "relevant_sessions",
         "relevant_excerpts",
         "active_interventions",
         "support_choices",
         "process_preferences",
     )
-    while len(payload := bounded.model_dump_json()) > max_chars:
+    while len(payload := _dump_context_envelope(bounded)) > max_chars:
         for field_name in removable:
             values = getattr(bounded, field_name)
             if values:
@@ -1795,5 +2956,5 @@ def _bounded_context_json(context: CaseContextResult, max_chars: int = MAX_CONTE
             elif bounded.accepted_focus:
                 bounded.accepted_focus = None
             else:
-                return bounded.model_dump_json()
+                return _dump_context_envelope(bounded)
     return payload

@@ -7,11 +7,20 @@ from typing import Any
 
 import pytest
 from pydantic_ai import ModelRequest, ModelResponse, models
-from pydantic_ai.messages import ThinkingPart, ToolReturnPart
+from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.messages import CachePoint, ThinkingPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 
-from filo.chat import CASE_CONTEXT_PREAMBLE, MAX_REPLY_CHARS, ChatSession
+from filo.chat import (
+    CASE_CONTEXT_PREAMBLE,
+    MAX_BROAD_LOOKUP_CHARS,
+    MAX_LOOKUP_CHARS,
+    MAX_REPLY_CHARS,
+    ChatSession,
+    _bounded_context_json,
+    _bounded_lookup,
+)
 from filo.memory import (
     ClaimFit,
     ClaimOrigin,
@@ -164,15 +173,22 @@ def test_session_history_is_separate_from_case_envelope(tmp_path) -> None:
     ChatSession(FunctionModel(stream_function=second), _pack(), store, "en-US").respond(
         "second message"
     )
-    user_prompts = [
-        str(part.content)
-        for message in captured
-        for part in message.parts
-        if getattr(part, "part_kind", "") == "user-prompt"
+    user_parts = [
+        part for message in captured for part in message.parts if isinstance(part, UserPromptPart)
     ]
-    assert user_prompts[0] == "first message"
-    assert user_prompts[-2].startswith(CASE_CONTEXT_PREAMBLE)
-    assert user_prompts[-1] == "second message"
+    # History carries a CachePoint boundary on the wire, never persisted into SQLite.
+    assert user_parts[0].content == ["first message", CachePoint()]
+    assert isinstance(user_parts[-2].content, str)
+    assert user_parts[-2].content.startswith(CASE_CONTEXT_PREAMBLE)
+    assert user_parts[-1].content == "second message"
+    persisted_history = store.load_session_history(store.active_session().id)  # type: ignore[union-attr]
+    assert not any(
+        isinstance(item, CachePoint)
+        for message in persisted_history
+        for part in message.parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+    )
 
 
 def test_provider_thinking_is_not_persisted(tmp_path) -> None:
@@ -678,8 +694,19 @@ def test_retrieve_case_context_can_refine_query_in_same_turn(tmp_path) -> None:
         "Can you look back at work calls?"
     )
     assert turn.tool_trace is not None
-    assert '"user_reports"' in turn.tool_trace
+    assert '"retrieved"' in turn.tool_trace
     assert turn.tool_trace.count("TOOL INPUT · retrieve_case_context") == 2
+    persisted = store.load_session_history(store.active_session().id)  # type: ignore[union-attr]
+    tool_returns = [
+        part
+        for message in persisted
+        for part in message.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == "retrieve_case_context"
+    ]
+    assert len(tool_returns) == 2
+    assert all(
+        isinstance(part.content, dict) and "retrieved" in part.content for part in tool_returns
+    )
     metadata = next(
         message["turn_metadata"]
         for message in store.export()["messages"]
@@ -1050,3 +1077,589 @@ def test_consolidation_asks_for_a_plain_output_tool(tmp_path) -> None:
 
     assert closed is not None and closed.summary == "Calls came up."
     assert strict == [False]
+
+
+def test_prefix_stable_static_instructions_and_dynamic_cues_with_conversation_id(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    old = datetime.now(UTC) - timedelta(days=30)
+    prior = store.start_session(old)
+    store.save_turn(prior, "Earlier chat", "Noted.", [], old)
+    store.close_session(prior, now=old)
+
+    static_prefixes: list[str] = []
+    dynamic_parts_seen: list[list[str]] = []
+    conversation_ids: list[str | None] = []
+
+    async def stream(messages: list[Any], info: Any):
+        parts = info.model_request_parameters.instruction_parts
+        static_parts = [part.content for part in parts if not part.dynamic]
+        dynamic_parts = [part.content for part in parts if part.dynamic]
+        static_prefixes.append("\n".join(static_parts))
+        dynamic_parts_seen.append(dynamic_parts)
+        conversation_ids.append(messages[-1].conversation_id)
+        yield "Here with you."
+
+    chat = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US")
+    start = datetime.now(UTC)
+    for turn in range(21):
+        chat.respond(f"Turn {turn}", now=start + timedelta(minutes=turn))
+
+    # Static prefix is 100% immutable across long-gap turn 1, normal turns, and AI-reminder turn 20.
+    assert len(set(static_prefixes)) == 1
+    runtime_static = static_prefixes[0].removeprefix(_pack().root_instructions)
+    assert "provisional" not in runtime_static.lower()
+    assert all("provisional" not in text.lower() for group in dynamic_parts_seen for text in group)
+    assert any("long gap" in text for text in dynamic_parts_seen[0])
+    assert dynamic_parts_seen[1] == []
+    assert any("An AI reminder is due:" in text for text in dynamic_parts_seen[19])
+    assert dynamic_parts_seen[20] == []
+    active = store.active_session()
+    assert active is not None
+    assert set(conversation_ids) == {active.id}
+
+
+@pytest.mark.parametrize("mode", [MemoryMode.TRANSCRIPT_ONLY, MemoryMode.EPHEMERAL])
+def test_non_standard_modes_state_forget_content_remains_available(
+    tmp_path: Path, mode: MemoryMode
+) -> None:
+    seen_instructions: list[str] = []
+    seen_tools: set[str] = set()
+
+    async def stream(messages: list[Any], info: Any):
+        seen_tools.update(tool.name for tool in info.function_tools)
+        seen_instructions.extend(
+            message.instructions
+            for message in messages
+            if isinstance(message, ModelRequest) and message.instructions
+        )
+        yield "Understood."
+
+    store = MemoryStore(ephemeral=True) if mode is MemoryMode.EPHEMERAL else MemoryStore(tmp_path)
+    ChatSession(
+        FunctionModel(stream_function=stream), _pack(), store, "en-US", memory_mode=mode
+    ).respond("Hello.")
+    assert "forget_content" in seen_tools
+    assert any("forget_content" in text for text in seen_instructions)
+
+
+def test_forget_content_v2_round_ids_topic_terms_preview_and_five_quote_cap(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    now = datetime.now(UTC)
+    session = store.start_session(now - timedelta(days=2))
+    first_id = store.save_turn(
+        session,
+        "Last summer my cousin Imogen visited the lake house",
+        "That sounds memorable.",
+        [],
+        now - timedelta(days=2),
+    )
+    store.close_session(session, summary="Imogen visited.", now=now - timedelta(days=2))
+    second_session = store.start_session(now - timedelta(days=1))
+    second_id = store.save_turn(
+        second_session,
+        "Imogen called again about the lake house keys",
+        "Got it.",
+        [],
+        now - timedelta(days=1),
+    )
+    store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Imogen called again about the lake house keys",
+                evidence_quote="Imogen called again about the lake house keys",
+            )
+        ],
+        second_id,
+        "Imogen called again about the lake house keys",
+        now - timedelta(days=1),
+    )
+    store.close_session(second_session, summary="Imogen called.", now=now - timedelta(days=1))
+
+    # Unknown round_id triggers ModelRetry; session_id lookup unlocks it in available_excerpt_ids.
+    preview_results: list[dict[str, Any]] = []
+    retries: list[str] = []
+
+    async def stream(messages: list[Any], _info: Any):
+        retries[:] = [str(part.content) for part in _tool_retries(messages)]
+        forget_returns = [
+            part.content
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+            and part.outcome == "success"
+            and part.tool_name == "forget_content"
+        ]
+        if forget_returns:
+            preview_results.append(forget_returns[-1])  # type: ignore[arg-type]
+            yield "I have removed everything about Imogen from future recall."
+        elif not retries:
+            yield _tool(
+                "forget_content",
+                {
+                    "request_quote": "Please forget everything about Imogen",
+                    "round_ids": [999999],
+                },
+                "bad-rid",
+            )
+        elif not _has_return(messages, "retrieve_case_context"):
+            yield _tool(
+                "retrieve_case_context",
+                {"query": "Imogen", "session_id": session.id},
+                "lookup-imogen",
+            )
+        else:
+            yield _tool(
+                "forget_content",
+                {
+                    "request_quote": "Please forget everything about Imogen",
+                    "round_ids": [first_id],
+                    "topic_terms": ["Imogen"],
+                },
+                "good-forget",
+            )
+
+    ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").respond(
+        "Please forget everything about Imogen at the lake house", now=now
+    )
+    assert any("relevant_excerpts" in item for item in retries)
+    assert preview_results
+    assert preview_results[0]["matching_rounds"] >= 2
+    assert preview_results[0]["matching_claims"] == 1
+    assert store.list_claims() == []
+    after = store.retrieve_case_context("Imogen lake house", now=now + timedelta(minutes=1))
+    assert after.relevant_excerpts == []
+
+
+def test_forget_content_allows_five_quotes_and_rejects_sixth(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    now = datetime.now(UTC)
+    session = store.start_session(now - timedelta(days=1))
+    quotes = [
+        "my cousin baked bread",
+        "the red bicycle broke",
+        "the rain soaked everything",
+        "we missed the ferry",
+        "the suitcase tore open",
+        "the train stopped late",
+    ]
+    for idx, quote in enumerate(quotes):
+        store.save_turn(
+            session, f"Remember {quote} that day", "Noted.", [], now - timedelta(hours=10 - idx)
+        )
+    store.close_session(session, now=now - timedelta(hours=2))
+
+    retries: list[str] = []
+
+    async def stream(messages: list[Any], _info: Any):
+        retries[:] = [str(part.content) for part in _tool_retries(messages)]
+        successes = sum(
+            isinstance(part, ToolReturnPart)
+            and part.outcome == "success"
+            and part.tool_name == "forget_content"
+            for message in messages
+            for part in message.parts
+        )
+        if successes == 0:
+            yield _tool(
+                "forget_content",
+                {"request_quote": "Please forget those trips", "content_quotes": quotes[:5]},
+                "five",
+            )
+        elif not retries:
+            yield _tool(
+                "forget_content",
+                {"request_quote": "Please forget those trips", "content_quotes": [quotes[5]]},
+                "sixth",
+            )
+        else:
+            yield "Done."
+
+    ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").respond(
+        "Please forget those trips", now=now
+    )
+    assert any("at most 5" in item for item in retries)
+
+
+def test_query_dilution_guard_preserves_short_followups_and_avoids_diluting_self_contained(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    prior_text = "Yesterday I argued with my landlord about the broken heating boiler"
+    store.save_turn(session, prior_text, "That sounds frustrating.", [])
+    chat = ChatSession(FunctionModel(lambda *_: None), _pack(), store, "en-US")
+
+    # Short follow-ups keep prior context.
+    assert prior_text in chat._retrieval_query(session, "Yes, that one")
+    assert prior_text in chat._retrieval_query(session, "What about last week?")
+    assert prior_text in chat._retrieval_query(session, "Actually that is not true anymore")
+
+    # Self-contained >= 6 content words does NOT get diluted by prior turns.
+    long_new = (
+        "Tomorrow morning my manager scheduled an unexpected quarterly performance review downtown"
+    )
+    assert chat._retrieval_query(session, long_new) == long_new
+
+    # Explicit forget/memory reference with concrete subject words does NOT get diluted.
+    forget_new = "Please forget the sailing trip with Matteo in Sardinia"
+    assert chat._retrieval_query(session, forget_new) == forget_new
+
+
+def test_retrieve_case_context_forwards_v2_filters_and_broad_cap(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    t0 = datetime(2026, 6, 1, 10, tzinfo=UTC)
+    s1 = store.start_session(t0)
+    store.save_turn(s1, "June project deadline stressed me out", "Go on.", [], t0)
+    store.close_session(s1, summary="June deadline.", now=t0 + timedelta(hours=1))
+    s2 = store.start_session(t0 + timedelta(days=30))
+    store.save_turn(
+        s2, "July vacation in the mountains felt calm", "Nice.", [], t0 + timedelta(days=30)
+    )
+    store.close_session(s2, summary="July mountains.", now=t0 + timedelta(days=30, hours=1))
+
+    tool_returns: list[dict[str, Any]] = []
+    retries: list[str] = []
+
+    async def stream(messages: list[Any], _info: Any):
+        retries[:] = [str(part.content) for part in _tool_retries(messages)]
+        returns = [
+            part.content
+            for message in messages
+            for part in message.parts
+            if isinstance(part, ToolReturnPart)
+            and part.outcome == "success"
+            and part.tool_name == "retrieve_case_context"
+        ]
+        if returns:
+            tool_returns.append(returns[-1])  # type: ignore[arg-type]
+            yield "I looked back at June."
+        elif not retries:
+            yield _tool(
+                "retrieve_case_context",
+                {"query": "deadline", "since": "not-a-date"},
+                "bad-date",
+            )
+        else:
+            yield _tool(
+                "retrieve_case_context",
+                {
+                    "query": "deadline",
+                    "since": "2026-06-01",
+                    "until": "2026-06-15",
+                    "session_id": s1.id,
+                    "broad": True,
+                },
+                "good-lookup",
+            )
+
+    ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").respond(
+        "What happened in June?", now=t0 + timedelta(days=40)
+    )
+    assert any("Invalid retrieval filter" in item for item in retries)
+    assert tool_returns
+    excerpts = tool_returns[0]["relevant_excerpts"]
+    assert any("June project deadline" in item["quote"] for item in excerpts)
+    assert all("July vacation" not in item["quote"] for item in excerpts)
+
+    # Broad lookup cap allows up to MAX_BROAD_LOOKUP_CHARS (> MAX_LOOKUP_CHARS).
+    big_payload: dict[str, object] = {
+        "user_reports": [{"id": f"c{i}", "content": "x" * 700} for i in range(20)],
+        "relevant_sessions": [],
+        "relevant_excerpts": [],
+    }
+    narrow = _bounded_lookup(big_payload, max_chars=MAX_LOOKUP_CHARS)
+    broad = _bounded_lookup(big_payload, max_chars=MAX_BROAD_LOOKUP_CHARS)
+    assert len(json.dumps(narrow)) <= MAX_LOOKUP_CHARS
+    assert MAX_LOOKUP_CHARS < len(json.dumps(broad)) <= MAX_BROAD_LOOKUP_CHARS
+
+
+def test_trimmer_keeps_relevant_sessions_longer_than_claims_and_strips_nested_nones(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    start = datetime.now(UTC) - timedelta(days=40)
+    # Seed unrelated background sessions so BM25 IDF separates the target topic cleanly.
+    for index in range(10):
+        bg = store.start_session(start + timedelta(days=index))
+        store.save_turn(
+            bg,
+            f"Weekend gardening and sourdough baking note {index}",
+            "Nice.",
+            [],
+            start + timedelta(days=index),
+        )
+        store.close_session(
+            bg,
+            summary=f"Gardening and baking session {index}.",
+            now=start + timedelta(days=index, hours=1),
+        )
+    for index in range(15):
+        when = start + timedelta(days=12 + index)
+        s = store.start_session(when)
+        text = f"Call pattern {index}: " + "anxious before morning work phone calls " * 8
+        mid = store.save_turn(s, text, "Noted.", [], when)
+        store.add_user_reports(
+            [UserReport(kind=MemoryKind.PATTERN, content=text, evidence_quote=text)],
+            mid,
+            text,
+            when,
+        )
+        store.close_session(
+            s,
+            summary=f"Session {index} about morning work phone calls.",
+            now=when + timedelta(hours=1),
+        )
+    context = store.retrieve_case_context("morning work phone calls")
+    assert context.relevant_sessions
+    assert context.user_reports
+
+    bounded = json.loads(_bounded_context_json(context, max_chars=8_000))
+    # Top-level keys remain intact even when None; nested objects omit None keys.
+    for key in (
+        "accepted_focus",
+        "proposed_focus",
+        "latest_session",
+        "elapsed_since_latest_session",
+    ):
+        assert key in bounded
+    if bounded["user_reports"]:
+        assert all(value is not None for value in bounded["user_reports"][0].values())
+    # Claims trim before relevant_sessions.
+    assert len(bounded["user_reports"]) < len(context.user_reports)
+    assert len(bounded["relevant_sessions"]) == len(context.relevant_sessions)
+
+
+def test_intervention_tool_wires_woop_if_then_plan(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+
+    async def create(messages: list[Any], _info: Any):
+        yield (
+            "Great, we have a clear cue and step."
+            if _has_return(messages)
+            else _tool(
+                "record_intervention",
+                {
+                    "action": {
+                        "skill": "take-a-small-step",
+                        "description": "Make one two-minute call",
+                        "state": "agreed",
+                        "consent_evidence_quote": "Yes I will try it",
+                        "planned_for": "Tuesday at 9am",
+                        "if_then_plan": "If I stall at 9am, I will draft a two-line text first",
+                    }
+                },
+            )
+        )
+
+    ChatSession(FunctionModel(stream_function=create), _pack(), store, "en-US").respond(
+        "Yes I will try it Tuesday at 9am; if I stall I will draft a text first."
+    )
+    (record,) = store.list_interventions()
+    assert record.if_then_plan == "If I stall at 9am, I will draft a two-line text first"
+
+    async def update(messages: list[Any], _info: Any):
+        current_return = any(
+            isinstance(part, ToolReturnPart)
+            and part.outcome == "success"
+            and part.tool_call_id == "upd"
+            for message in messages
+            for part in message.parts
+        )
+        yield (
+            "Updated."
+            if current_return
+            else _tool(
+                "record_intervention",
+                {
+                    "action": {
+                        "record_id": record.id,
+                        "skill": record.skill,
+                        "description": record.description,
+                        "state": "agreed",
+                        "consent_evidence_quote": "Let's change the backup step",
+                        "if_then_plan": "If I freeze, I will take three breaths and dial",
+                    }
+                },
+                "upd",
+            )
+        )
+
+    ChatSession(FunctionModel(stream_function=update), _pack(), store, "en-US").respond(
+        "Let's change the backup step."
+    )
+    (updated,) = store.list_interventions()
+    assert updated.if_then_plan == "If I freeze, I will take three breaths and dial"
+
+
+def test_consolidation_validates_formulation_links_and_places_static_data_ahead_of_cache_point(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    text = "Phone calls at work make my chest tight"
+    mid = store.save_turn(session, text, "That sounds hard.", [])
+    (claim,) = store.add_user_reports(
+        [UserReport(kind=MemoryKind.PATTERN, content=text, evidence_quote=text)], mid, text
+    )
+    hyp = store.add_hypothesis(
+        "Fear of criticism may drive avoidance",
+        linked_claim_ids=[claim.id],
+        evidence_message_ids=[mid],
+    )
+
+    attempts = 0
+    seen_history_parts: list[Any] = []
+
+    async def stream(messages: list[Any], _info: Any):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            seen_history_parts.extend(messages[0].parts)
+            # First attempt puts an unknown claim ID -> must trigger ModelRetry!
+            yield _tool(
+                "final_result",
+                {
+                    "summary": "Work calls came up.",
+                    "formulation_links": [{"field": "presenting_concerns", "claim_ids": ["bogus"]}],
+                },
+                "a1",
+            )
+        elif attempts == 2:
+            # Second attempt puts an agent_hypothesis into a descriptive field -> ModelRetry.
+            yield _tool(
+                "final_result",
+                {
+                    "summary": "Work calls came up.",
+                    "formulation_links": [{"field": "presenting_concerns", "claim_ids": [hyp.id]}],
+                },
+                "a2",
+            )
+        else:
+            yield _tool(
+                "final_result",
+                {
+                    "summary": "Work calls came up.",
+                    "formulation_links": [
+                        {"field": "presenting_concerns", "claim_ids": [claim.id]},
+                        {"field": "open_hypotheses", "claim_ids": [hyp.id]},
+                    ],
+                },
+                "a3",
+            )
+
+    closed = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").end()
+    assert attempts == 3
+    assert closed is not None and closed.summary == "Work calls came up."
+    formulation = store.load_formulation()
+    assert formulation.evidence["presenting_concerns"] == [claim.id]
+    assert formulation.evidence["open_hypotheses"] == [hyp.id]
+    # Static formulation+claims sit ahead of CachePoint(), dynamic part after.
+    assert isinstance(seen_history_parts[0], UserPromptPart)
+    assert isinstance(seen_history_parts[0].content, list)
+    assert isinstance(seen_history_parts[0].content[-1], CachePoint)
+    assert "available_claims" in str(seen_history_parts[0].content[0])
+
+
+def test_consolidation_falls_back_from_tool_output_to_native_or_prompted_output(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    store.save_turn(session, "Sleep was rough this week", "Sounds draining.", [])
+    calls = 0
+
+    async def stream(_messages: list[Any], info: Any):
+        nonlocal calls
+        calls += 1
+        if info.output_tools:
+            raise UnexpectedModelBehavior("Model does not support tool output")
+        yield json.dumps({"summary": "Sleep difficulties discussed."})
+
+    closed = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").end()
+    assert calls == 2
+    assert closed is not None
+    assert closed.consolidation_error is None
+    assert closed.summary == "Sleep difficulties discussed."
+
+
+def test_consolidation_chunk_size_scales_with_small_input_budget(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    start = datetime(2026, 9, 1, 9, tzinfo=UTC)
+    session = store.start_session(start)
+    for i in range(12):
+        store.save_turn(
+            session, f"Turn {i} " + ("word " * 250), "ok", [], start + timedelta(minutes=i)
+        )
+    chunk_lengths: list[int] = []
+
+    async def stream(messages: list[Any], _info: Any):
+        last_part = messages[-1].parts[-1]
+        if isinstance(last_part.content, str):
+            chunk_lengths.append(len(last_part.content))
+        yield _tool("final_result", {"summary": f"Chunk {len(chunk_lengths)}"})
+
+    chat = ChatSession(
+        FunctionModel(stream_function=stream),
+        _pack(),
+        store,
+        "en-US",
+        context_window_tokens=16_000,
+    )
+    chat.input_token_budget = 6_000
+    assert chat._consolidation_chunk_chars() == int(6_000 * 0.45 * 3.2)
+    closed = chat.end(start + timedelta(hours=1))
+    assert closed is not None
+    assert len(chunk_lengths) >= 2
+
+
+def test_sleep_time_idle_and_deferred_consolidation_helpers(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    t0 = datetime(2026, 10, 1, 9, tzinfo=UTC)
+    consolidation_calls = 0
+
+    async def stream(_messages: list[Any], info: Any):
+        nonlocal consolidation_calls
+        if info.output_tools:
+            consolidation_calls += 1
+            yield _tool("final_result", {"summary": f"Consolidated #{consolidation_calls}"})
+        else:
+            yield "I hear you."
+
+    # 1. consolidate_expired_if_idle: False when active & fresh, True after >8h gap.
+    chat = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US")
+    assert chat.consolidate_expired_if_idle(now=t0) is False
+    chat.respond("First session message", now=t0)
+    assert chat.consolidate_expired_if_idle(now=t0 + timedelta(hours=2)) is False
+    assert chat.consolidate_expired_if_idle(now=t0 + timedelta(hours=9)) is True
+    assert consolidation_calls == 1
+    assert store.active_session() is None
+    assert store.list_sessions()[0].summary == "Consolidated #1"
+    assert chat.consolidate_expired_if_idle(now=t0 + timedelta(hours=10)) is False
+
+    # 2. defer_consolidation=True closes synchronously, queues ID, and keeps new session focus.
+    deferred = ChatSession(
+        FunctionModel(stream_function=stream),
+        _pack(),
+        store,
+        "en-US",
+        defer_consolidation=True,
+    )
+    deferred.respond("Session two message", now=t0 + timedelta(hours=11))
+    s2 = store.active_session()
+    assert s2 is not None
+    # Trigger inactivity rollover (>8h later) without blocking on consolidation LLM call.
+    deferred.respond("Session three message", now=t0 + timedelta(hours=21))
+    assert consolidation_calls == 1  # No consolidation model call ran synchronously!
+    assert deferred.pending_consolidation_ids == (s2.id,)
+    # Simulate session three proposing a new focus before background consolidation finishes.
+    store.set_focus("Keep focus on session three", accepted=False, now=t0 + timedelta(hours=21))
+    finished = deferred.consolidate_session_by_id(s2.id)
+    assert consolidation_calls == 2
+    assert finished is not None and finished.summary == "Consolidated #2"
+    assert deferred.pending_consolidation_ids == ()
+    assert store.load_formulation().proposed_focus == "Keep focus on session three"

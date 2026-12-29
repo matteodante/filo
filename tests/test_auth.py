@@ -6,9 +6,9 @@ import subprocess
 import sys
 import threading
 import time
-from io import BytesIO
+from importlib.metadata import version
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.parse import parse_qs
 
 import httpx2
 import pytest
@@ -51,18 +51,35 @@ def _token(account_id: str) -> str:
     return f"header.{encoded}.signature"
 
 
-def test_device_login_saves_encrypted_tokens(tmp_path: Path, monkeypatch: object) -> None:
+def test_device_login_saves_encrypted_tokens(tmp_path: Path) -> None:
     access = _token("account-123")
+    seen_requests: list[httpx2.Request] = []
 
-    def fake_request(url: str, payload: dict[str, object], *, form: bool = False):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen_requests.append(request)
+        url = str(request.url)
         if url == auth.DEVICE_USER_CODE_URL:
-            return {"device_auth_id": "device", "user_code": "ABCD", "interval": 1}
+            assert request.headers["content-type"].startswith("application/json")
+            return httpx2.Response(
+                200, json={"device_auth_id": "device", "user_code": "ABCD", "interval": 1}
+            )
         if url == auth.DEVICE_TOKEN_URL:
-            return {"authorization_code": "code", "code_verifier": "verifier"}
-        assert form
-        return {"access_token": access, "refresh_token": "refresh-secret", "expires_in": 3600}
+            return httpx2.Response(
+                200, json={"authorization_code": "code", "code_verifier": "verifier"}
+            )
+        assert url == auth.TOKEN_URL
+        assert request.headers["content-type"].startswith("application/x-www-form-urlencoded")
+        form = parse_qs(request.content.decode())
+        assert form["grant_type"] == ["authorization_code"]
+        return httpx2.Response(
+            200,
+            json={
+                "access_token": access,
+                "refresh_token": "refresh-secret",
+                "expires_in": 3600,
+            },
+        )
 
-    monkeypatch.setattr(auth, "_request_json", fake_request)  # type: ignore[attr-defined]
     messages: list[str] = []
     store = MemoryStore(tmp_path)
 
@@ -72,28 +89,36 @@ def test_device_login_saves_encrypted_tokens(tmp_path: Path, monkeypatch: object
         open_browser=lambda _url: None,
         sleep=lambda _seconds: None,
         monotonic=lambda: 0,
+        transport=httpx2.MockTransport(handler),
     )
 
     assert credential.account_id == "account-123"
     assert auth.load_credential(store) == credential
     assert "ABCD" in messages[0]
+    expected_ua = f"filo-cli/{version('filo-cli')}"
+    assert [req.headers["user-agent"] for req in seen_requests] == [expected_ua] * 3
     database = (tmp_path / "filo.db").read_bytes()
     assert b"refresh-secret" not in database
     assert access.encode() not in database
 
 
-def test_device_login_accepts_string_poll_interval(tmp_path: Path, monkeypatch: object) -> None:
+def test_device_login_accepts_string_poll_interval(tmp_path: Path) -> None:
     access = _token("account-123")
 
-    def fake_request(url: str, payload: dict[str, object], *, form: bool = False):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        url = str(request.url)
         if url == auth.DEVICE_USER_CODE_URL:
-            return {"device_auth_id": "device", "user_code": "ABCD", "interval": " 5 "}
+            return httpx2.Response(
+                200, json={"device_auth_id": "device", "user_code": "ABCD", "interval": " 5 "}
+            )
         if url == auth.DEVICE_TOKEN_URL:
-            return {"authorization_code": "code", "code_verifier": "verifier"}
-        assert form
-        return {"access_token": access, "refresh_token": "refresh", "expires_in": 3600}
+            return httpx2.Response(
+                200, json={"authorization_code": "code", "code_verifier": "verifier"}
+            )
+        return httpx2.Response(
+            200, json={"access_token": access, "refresh_token": "refresh", "expires_in": 3600}
+        )
 
-    monkeypatch.setattr(auth, "_request_json", fake_request)  # type: ignore[attr-defined]
     sleeps: list[float] = []
 
     auth.login_codex(
@@ -102,45 +127,48 @@ def test_device_login_accepts_string_poll_interval(tmp_path: Path, monkeypatch: 
         open_browser=lambda _url: None,
         sleep=sleeps.append,
         monotonic=lambda: 0,
+        transport=httpx2.MockTransport(handler),
     )
 
     assert sleeps == [5.0]
 
 
-def test_device_login_rejects_invalid_poll_interval(tmp_path: Path, monkeypatch: object) -> None:
-    monkeypatch.setattr(
-        auth,
-        "_request_json",
-        lambda *_args, **_kwargs: {
-            "device_auth_id": "device",
-            "user_code": "ABCD",
-            "interval": "immediate",
-        },
-    )  # type: ignore[attr-defined]
+def test_device_login_rejects_invalid_poll_interval(tmp_path: Path) -> None:
+    transport = httpx2.MockTransport(
+        lambda _req: httpx2.Response(
+            200,
+            json={"device_auth_id": "device", "user_code": "ABCD", "interval": "immediate"},
+        )
+    )
 
     with pytest.raises(auth.AuthError, match="invalid interval"):
-        auth.login_codex(MemoryStore(tmp_path))
+        auth.login_codex(MemoryStore(tmp_path), transport=transport)
 
 
-def test_device_login_respects_pending_and_slow_down(tmp_path: Path, monkeypatch: object) -> None:
+def test_device_login_respects_pending_and_slow_down(tmp_path: Path) -> None:
     access = _token("account-123")
     attempts = 0
 
-    def fake_request(url: str, payload: dict[str, object], *, form: bool = False):
+    def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal attempts
+        url = str(request.url)
         if url == auth.DEVICE_USER_CODE_URL:
-            return {"device_auth_id": "device", "user_code": "ABCD", "interval": 1}
+            return httpx2.Response(
+                200, json={"device_auth_id": "device", "user_code": "ABCD", "interval": 1}
+            )
         if url == auth.DEVICE_TOKEN_URL:
             attempts += 1
             if attempts == 1:
-                raise auth._HTTPError(400, '{"error":"deviceauth_authorization_pending"}')
+                return httpx2.Response(400, json={"error": "deviceauth_authorization_pending"})
             if attempts == 2:
-                raise auth._HTTPError(429, '{"error":{"code":"slow_down"}}')
-            return {"authorization_code": "code", "code_verifier": "verifier"}
-        assert form
-        return {"access_token": access, "refresh_token": "refresh", "expires_in": 3600}
+                return httpx2.Response(429, json={"error": {"code": "slow_down"}})
+            return httpx2.Response(
+                200, json={"authorization_code": "code", "code_verifier": "verifier"}
+            )
+        return httpx2.Response(
+            200, json={"access_token": access, "refresh_token": "refresh", "expires_in": 3600}
+        )
 
-    monkeypatch.setattr(auth, "_request_json", fake_request)  # type: ignore[attr-defined]
     sleeps: list[float] = []
 
     auth.login_codex(
@@ -149,14 +177,13 @@ def test_device_login_respects_pending_and_slow_down(tmp_path: Path, monkeypatch
         open_browser=lambda _url: None,
         sleep=sleeps.append,
         monotonic=lambda: 0,
+        transport=httpx2.MockTransport(handler),
     )
 
     assert sleeps == [1.0, 1.0, 6.0]
 
 
-def test_expired_token_is_refreshed_when_building_model(
-    tmp_path: Path, monkeypatch: object
-) -> None:
+def test_expired_token_is_refreshed_when_building_model(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path)
     auth.save_credential(
         store,
@@ -169,19 +196,21 @@ def test_expired_token_is_refreshed_when_building_model(
     )
     refreshed_access = _token("new-account")
 
-    def fake_request(url: str, payload: dict[str, object], *, form: bool = False):
-        assert url == auth.TOKEN_URL
-        assert form
-        assert payload["refresh_token"] == "old-refresh"
-        return {
-            "access_token": refreshed_access,
-            "refresh_token": "new-refresh",
-            "expires_in": 3600,
-        }
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert str(request.url) == auth.TOKEN_URL
+        assert request.headers["content-type"].startswith("application/x-www-form-urlencoded")
+        form = parse_qs(request.content.decode())
+        assert form["refresh_token"] == ["old-refresh"]
+        return httpx2.Response(
+            200,
+            json={
+                "access_token": refreshed_access,
+                "refresh_token": "new-refresh",
+                "expires_in": 3600,
+            },
+        )
 
-    monkeypatch.setattr(auth, "_request_json", fake_request)  # type: ignore[attr-defined]
-
-    model = auth.codex_model(store, "gpt-5.6-sol")
+    model = auth.codex_model(store, "gpt-5.6-sol", transport=httpx2.MockTransport(handler))
 
     assert model.model_name == "gpt-5.6-sol"
     assert auth.load_credential(store).account_id == "new-account"  # type: ignore[union-attr]
@@ -367,26 +396,99 @@ def test_concurrent_processes_spend_the_refresh_token_once(tmp_path: Path) -> No
 
 
 def test_tokens_stay_out_of_errors_and_representations(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = MemoryStore(tmp_path)
     credential = _credential("account", expires_at=0, refresh="refresh-secret-value")
     auth.save_credential(store, credential)
-    leaked_body = b'{"error": {"code": "invalid_grant", "message": "refresh-secret-value"}}'
+    leaked_body = '{"error": {"code": "invalid_grant", "message": "refresh-secret-value"}}'
 
-    def rejecting(request: object, timeout: float = 0) -> object:
-        raise HTTPError(auth.TOKEN_URL, 400, "Bad Request", hdrs=None, fp=BytesIO(leaked_body))  # type: ignore[arg-type]
-
-    monkeypatch.setattr(auth, "urlopen", rejecting)
+    transport = httpx2.MockTransport(
+        lambda _req: httpx2.Response(
+            400, content=leaked_body.encode(), headers={"content-type": "application/json"}
+        )
+    )
 
     with pytest.raises(auth.AuthError) as raised:
-        auth.codex_model(store, "gpt-5.6-sol")
+        auth.codex_model(store, "gpt-5.6-sol", transport=transport)
 
-    rendered = f"{raised.value} {raised.value!r} {credential!r} {credential}"
+    assert not hasattr(raised.value, "body")
+    assert raised.value.__cause__ is None
+    rendered = f"{raised.value} {raised.value!r} {vars(raised.value)!r} {credential!r} {credential}"
     assert "invalid_grant" in str(raised.value)
     for secret in ("refresh-secret-value", credential.access_token):
         assert secret not in rendered
     assert "refresh-secret-value" not in capsys.readouterr().out
+
+
+def test_network_and_malformed_auth_errors_never_leak_secrets(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    auth.save_credential(store, _credential("account", expires_at=0, refresh="top-secret-refresh"))
+
+    def failing_connect(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("dial failed with top-secret-refresh", request=request)
+
+    with pytest.raises(auth.AuthError) as connect_err:
+        auth.codex_model(store, "gpt-5.6-sol", transport=httpx2.MockTransport(failing_connect))
+    assert "top-secret-refresh" not in str(connect_err.value)
+    assert connect_err.value.__cause__ is None
+
+    def failing_timeout(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("timeout carrying top-secret-refresh", request=request)
+
+    with pytest.raises(auth.AuthError, match="timed out") as timeout_err:
+        auth.codex_model(store, "gpt-5.6-sol", transport=httpx2.MockTransport(failing_timeout))
+    assert "top-secret-refresh" not in str(timeout_err.value)
+    assert timeout_err.value.__cause__ is None
+
+    malformed = httpx2.MockTransport(
+        lambda _req: httpx2.Response(200, content=b"not-json top-secret-refresh")
+    )
+    with pytest.raises(auth.AuthError, match="malformed") as malformed_err:
+        auth.codex_model(store, "gpt-5.6-sol", transport=malformed)
+    assert "top-secret-refresh" not in str(malformed_err.value)
+    assert malformed_err.value.__cause__ is None
+
+
+def test_login_codex_pools_one_httpx2_client_across_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    access = _token("pooled-account")
+    created_clients: list[httpx2.Client] = []
+    real_auth_client = auth._auth_client
+
+    def spy_client(*, transport: httpx2.BaseTransport | None = None) -> httpx2.Client:
+        client = real_auth_client(transport=transport)
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(auth, "_auth_client", spy_client)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        url = str(request.url)
+        if url == auth.DEVICE_USER_CODE_URL:
+            return httpx2.Response(
+                200, json={"device_auth_id": "device", "user_code": "POOL", "interval": 1}
+            )
+        if url == auth.DEVICE_TOKEN_URL:
+            return httpx2.Response(
+                200, json={"authorization_code": "code", "code_verifier": "verifier"}
+            )
+        return httpx2.Response(
+            200, json={"access_token": access, "refresh_token": "refresh", "expires_in": 3600}
+        )
+
+    auth.login_codex(
+        MemoryStore(tmp_path),
+        notify=lambda _msg: None,
+        open_browser=lambda _url: None,
+        sleep=lambda _s: None,
+        monotonic=lambda: 0,
+        transport=httpx2.MockTransport(handler),
+    )
+
+    assert len(created_clients) == 1
+    assert created_clients[0].is_closed
 
 
 def test_repeated_unauthorized_responses_refresh_only_once(tmp_path: Path) -> None:
@@ -426,20 +528,24 @@ def test_logout_takes_effect_in_a_running_token_source(tmp_path: Path) -> None:
         tokens.current()
 
 
-def test_login_waits_for_a_refresh_holding_the_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_login_waits_for_a_refresh_holding_the_lock(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path)
     access = _token("new-login")
 
-    def fake_request(url: str, payload: dict[str, object], *, form: bool = False):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        url = str(request.url)
         if url == auth.DEVICE_USER_CODE_URL:
-            return {"device_auth_id": "device", "user_code": "ABCD", "interval": 1}
+            return httpx2.Response(
+                200, json={"device_auth_id": "device", "user_code": "ABCD", "interval": 1}
+            )
         if url == auth.DEVICE_TOKEN_URL:
-            return {"authorization_code": "code", "code_verifier": "verifier"}
-        return {"access_token": access, "refresh_token": "refresh", "expires_in": 3600}
+            return httpx2.Response(
+                200, json={"authorization_code": "code", "code_verifier": "verifier"}
+            )
+        return httpx2.Response(
+            200, json={"access_token": access, "refresh_token": "refresh", "expires_in": 3600}
+        )
 
-    monkeypatch.setattr(auth, "_request_json", fake_request)
     login = threading.Thread(
         target=auth.login_codex,
         args=(store,),
@@ -448,6 +554,7 @@ def test_login_waits_for_a_refresh_holding_the_lock(
             "open_browser": lambda _url: None,
             "sleep": lambda _seconds: None,
             "monotonic": lambda: 0,
+            "transport": httpx2.MockTransport(handler),
         },
     )
 
@@ -548,6 +655,39 @@ def test_codex_request_carries_the_token_and_the_codex_dialect(
     assert request.headers["chatgpt-account-id"] == "account"
     assert body["store"] is False
     assert body["stream"] is True
+
+
+def test_codex_chat_session_sends_conversation_id_affinity_on_first_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from filo.chat import ChatSession
+    from filo.protocol import ProtocolPack
+
+    monkeypatch.setattr(models, "ALLOW_MODEL_REQUESTS", True)
+    store = MemoryStore(tmp_path)
+    auth.save_credential(store, _credential("account", expires_at=10**10))
+    seen: list[httpx2.Request] = []
+
+    def reject(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request)
+        return httpx2.Response(400, json={"error": {"message": "stop here"}})
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(reject))
+    provider = auth.FiloCodexProvider(auth.CodexTokenSource(store), http_client=client)
+    codex = OpenAICodexModel("gpt-5.6-sol", provider=provider)
+    pack = ProtocolPack.load(Path("protocols/transdiagnostic"))
+
+    with pytest.raises(Exception):  # noqa: B017
+        ChatSession(codex, pack, store, "en-US").respond("Hello Codex")
+
+    (request,) = seen
+    body = json.loads(request.content)
+    active = store.active_session()
+    assert active is not None
+    assert request.headers["session-id"] == active.id
+    assert request.headers["thread-id"] == active.id
+    assert request.headers["x-client-request-id"] == active.id
+    assert body["prompt_cache_key"] == active.id
 
 
 def test_token_source_is_a_pydantic_ai_credential_source(tmp_path: Path) -> None:
