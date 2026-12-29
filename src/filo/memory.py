@@ -5831,7 +5831,7 @@ def _near_duplicate(left: str, right: str) -> bool:
         return False
     if _has_broad_negation(left) != _has_broad_negation(right):
         return False
-    if _named_tokens(left) != _named_tokens(right):
+    if _claim_named_tokens(left) != _claim_named_tokens(right):
         return False
     normalized_left = " ".join(re.findall(r"\w+", left.casefold()))
     normalized_right = " ".join(re.findall(r"\w+", right.casefold()))
@@ -5844,35 +5844,66 @@ def _claims_conflict(left: str, right: str) -> bool:
         return False
     different_numbers = set(re.findall(r"\d+", left)) != set(re.findall(r"\d+", right))
     opposite_negation = _has_negation(left) != _has_negation(right)
-    distinct_names = _named_tokens(left) != _named_tokens(right)
+    distinct_names = _claim_named_tokens(left) != _claim_named_tokens(right)
     return different_numbers or opposite_negation or distinct_names
 
 
 _SENTENCE_START = re.compile(r"(?:^|[.!?\n\r])[\s\"'\u201c\u2018(\[]*$")
-
-
-def _named_tokens(value: str) -> set[str]:
-    ignored = {
-        "I",
-        "The",
-        "A",
-        "An",
-        "My",
-        "Il",
-        "Lo",
-        "La",
-        "Un",
-        "Una",
-        "Io",
-        "Mi",
+_NAMED_IGNORED = frozenset({"I", "The", "A", "An", "My", "Il", "Lo", "La", "Un", "Una", "Io", "Mi"})
+_NON_ENTITY_SINGLE_WORDS = frozenset(
+    {
+        "today",
+        "yesterday",
+        "tomorrow",
+        "actually",
+        "really",
+        "maybe",
+        "sometimes",
+        "lately",
+        "recently",
+        "oggi",
+        "ieri",
+        "domani",
+        "forse",
+        "sento",
+        "credo",
+        "penso",
+        "vorrei",
+        "voglio",
+        "sempre",
+        "spesso",
     }
+)
+
+
+def _claim_named_tokens(value: str) -> set[str]:
     names: set[str] = set()
     for match in re.finditer(r"\b[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'-]+\b", value):
         token = match.group(0)
-        if token in ignored or _SENTENCE_START.search(value[: match.start()]):
+        if token in _NAMED_IGNORED:
             continue
         folded = token.casefold()
         if folded in _STOPWORDS or folded.split("'", 1)[0] == "i":
+            continue
+        names.add(folded)
+    return names
+
+
+def _named_tokens(value: str) -> set[str]:
+    """Extract capitalized query entity tokens, ignoring sentence-initial non-entity starters."""
+    word_matches = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ'-]+", value)
+    single_word = len(word_matches) == 1
+    names: set[str] = set()
+    for match in re.finditer(r"\b[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'-]+\b", value):
+        token = match.group(0)
+        if token in _NAMED_IGNORED:
+            continue
+        folded = token.casefold()
+        if folded in _STOPWORDS or folded.split("'", 1)[0] == "i":
+            continue
+        if _SENTENCE_START.search(value[: match.start()]) and (
+            not single_word or folded in _NON_ENTITY_SINGLE_WORDS
+        ):
             continue
         names.add(folded)
     return names

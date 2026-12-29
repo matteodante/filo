@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -598,11 +599,17 @@ class FiloApp(App[None]):
             on_event=self._post_stream_event,
         )
 
+    def _post_message_threadsafe(self, message: Message) -> None:
+        if threading.get_ident() == self._thread_id:
+            self.post_message(message)
+        else:
+            self.call_from_thread(self.post_message, message)
+
     def _post_command_output(self, output: str) -> None:
-        self.post_message(self.CommandOutput(output))
+        self._post_message_threadsafe(self.CommandOutput(output))
 
     def _post_stream_event(self, event: TurnStreamEvent) -> None:
-        self.post_message(self.Streamed(event))
+        self._post_message_threadsafe(self.Streamed(event))
 
     async def _stop_reply_stream(self) -> None:
         stream = self._reply_stream

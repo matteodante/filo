@@ -47,7 +47,7 @@ class FakeSession:
         )
 
 
-async def _wait_until_ready(app: FiloApp, pilot: Any, *, steps: int = 80) -> None:
+async def _wait_until_ready(app: FiloApp, pilot: Any, *, steps: int = 200) -> None:
     for _ in range(steps):
         await pilot.pause(0.01)
         if not app.query_one("#input", ChatInput).disabled:

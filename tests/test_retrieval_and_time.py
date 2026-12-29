@@ -1348,13 +1348,64 @@ def test_forget_content_v2_topic_terms_preview_and_semantic_anchor_suppression(t
 def test_bm25_passes_recurring_topics_small_corpora_rare_tokens_and_named_tokens(
     tmp_path,
 ) -> None:
-    # Sentence-initial capitalized words are not entities unless they also appear mid-sentence.
+    # Sentence-initial capitalized words are not entities unless they also appear mid-sentence,
+    # except bare single-word entity queries (e.g., "Marco").
     assert _named_tokens("Today I felt anxious") == set()
+    assert _named_tokens("Today") == set()
     assert _named_tokens("Yesterday was rough. Actually, I slept poorly.") == set()
     assert _named_tokens("Oggi ho dormito poco. Sento molta ansia.") == set()
     assert _named_tokens("Today I met Marco") == {"marco"}
     assert _named_tokens("Marco called. I told Marco no.") == {"marco"}
     assert _named_tokens("What about Marco?") == {"marco"}
+    assert _named_tokens("Marco") == {"marco"}
+    assert _named_tokens("Marco?") == {"marco"}
+
+    # Sentence-initial proper names must still keep distinct claims separate (no silent merge).
+    names_store = MemoryStore(tmp_path / "distinct-names")
+    sn = names_store.start_session()
+    m_marta = names_store.save_turn(sn, "Marta helps me when I panic", "Noted.", [])
+    names_store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Marta helps me when I panic",
+                evidence_quote="Marta helps me when I panic",
+            )
+        ],
+        m_marta,
+        "Marta helps me when I panic",
+    )
+    m_sara = names_store.save_turn(sn, "Sara helps me when I panic", "Noted.", [])
+    names_store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Sara helps me when I panic",
+                evidence_quote="Sara helps me when I panic",
+            )
+        ],
+        m_sara,
+        "Sara helps me when I panic",
+    )
+    active_contents = {item.content for item in names_store.list_claims()}
+    assert active_contents == {"Marta helps me when I panic", "Sara helps me when I panic"}
+    from filo.memory import _claims_conflict
+
+    assert _claims_conflict(
+        "Marco ignores my messages at night",
+        "Luca ignores my messages at night",
+    )
+
+    # Bare single-name query ("Marco") retrieves matching rounds at N=1, N=3, N=10.
+    for total_rounds in (1, 3, 10):
+        bare_store = MemoryStore(tmp_path / f"bare-{total_rounds}")
+        sb = bare_store.start_session()
+        bare_store.save_turn(sb, "I talked with Marco after lunch", "How was it?", [])
+        for idx in range(1, total_rounds):
+            bare_store.save_turn(sb, f"Quiet gardening walk number {idx}", "Nice.", [])
+        bare_ctx = bare_store.retrieve_case_context("Marco")
+        assert len(bare_ctx.relevant_excerpts) == 1
+        assert "Marco" in bare_ctx.relevant_excerpts[0].quote
 
     # Multi-term exact matches pass for recurring primary topics even when df >= 55% of N.
     for total, matching in ((2, 2), (3, 3), (5, 4), (10, 6), (20, 12)):
