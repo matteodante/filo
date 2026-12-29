@@ -31,7 +31,7 @@ Filo is intended to support adult self-reflection and organization of user-provi
 It is not intended for diagnosis, prevention, monitoring, prediction, prognosis, treatment, or
 alleviation of any disease, disorder, injury, or disability.
 
-## Verified implementation boundary — 2026-07-24
+## Verified implementation boundary — 2026-12-29
 
 The root protocol and dynamically loaded skills are separate from a bounded JSON case-data message.
 The agent may use no skill, does not use a keyword router, and exposes only observable skill/claim/
@@ -43,7 +43,8 @@ deletion are implementation descriptions, not claims of therapeutic benefit.
 Since the rename to Filo, a Therapist data directory is never read or migrated, Filo stores migrate
 forward in one verified transaction, and unknown or newer stores are rejected without
 modification. The protocol manifest remains `experimental`, has no invented
-reviewers, and records source availability verification dated 2026-07-24.
+reviewers, and records source availability verifications dated 2026-07-24, 2026-08-04, and
+2026-12-29.
 
 ## Initial release assumptions
 

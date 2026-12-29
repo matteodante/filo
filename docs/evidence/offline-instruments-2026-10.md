@@ -1,12 +1,12 @@
 # Offline quality instruments, October 2026 (W0.6)
 
-Item W0.6 of `docs/improvement-program-2026-10.md`. No model provider was called and no API key
+Offline instrument baseline (W0.6, October 2026). No model provider was called and no API key
 was used. All data is synthetic: template-generated or hand-written invented people and events.
 Measured on 2026-10-16 and 2026-10-17, before main's #67 and #68 were merged in, in a 4-vCPU, 15 GB Linux cloud container, CPU only, with
 the pinned `Qwen/Qwen3-Embedding-0.6B` revision `97b0c614` that `filo setup` installs. Commands
 are in `tests/TEST_PLAN.md`.
 
-The gate precision corpus was not built; see the deviation in the program.
+The gate precision corpus was not built and remains open work.
 
 ## Summary
 
@@ -213,3 +213,7 @@ their own measurement:
 
 Adopted by the coordinator on 2026-10-17: archived rounds now use their own 0.35 floor
 (`MIN_ROUND_RELEVANCE`); claims and sessions keep 0.40.
+
+Closed in December 2026: the 1-word claim lexical-match flooding gap was replaced by in-process
+Okapi BM25 + dense RRF (`k=60`) with a compound acceptance gate requiring at least two matched
+content terms above a calibrated BM25 floor or a single rare high-IDF entity.

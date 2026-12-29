@@ -30,7 +30,15 @@ from test_telegram_delivery import USER_TEXT, FakeBotApi, _archived_user_message
 
 import filo.auth as auth
 from filo.chat import ChatSession
-from filo.failures import ContextFull, FailureKind, SetupProblem, classify
+from filo.failures import (
+    PROVIDER_ALIASES,
+    ContextFull,
+    FailureKind,
+    SetupProblem,
+    classify,
+    normalize_language,
+    session_model_name,
+)
 from filo.memory import MemoryMode, MemoryStore, TelegramDelivery
 from filo.protocol import ProtocolPack
 from filo.telegram import (
@@ -736,9 +744,8 @@ def test_telegram_retries_the_failed_message_and_records_the_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     api = FakeBotApi(_update())
-    monkeypatch.setattr("filo.telegram.urlopen", api)
     model_calls: list[str] = []
-    channel, store = _channel(tmp_path, model_calls)
+    channel, store = _channel(tmp_path, model_calls, transport=api)
     queue = store.queue_telegram_output
     failed = False
 
@@ -782,27 +789,24 @@ def _failing_model(message: str) -> FunctionModel:
     return FunctionModel(stream_function=stream)
 
 
-def _failed_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, MemoryStore]:
-    monkeypatch.setattr("filo.telegram.urlopen", FakeBotApi(_update()))
-    channel, store = _channel(tmp_path, [])
+def _failed_turn(tmp_path: Path) -> tuple[Any, MemoryStore]:
+    channel, store = _channel(tmp_path, [], transport=FakeBotApi(_update()))
     channel.session.model = _failing_model("provider down")
     channel.process_update(_update())
     assert channel.session.failed_text == USER_TEXT
     return channel, store
 
 
-def test_a_local_deletion_drops_the_failed_message(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    channel, store = _failed_turn(tmp_path, monkeypatch)
+def test_a_local_deletion_drops_the_failed_message(tmp_path: Path) -> None:
+    channel, store = _failed_turn(tmp_path)
 
     store.delete_all()
 
     assert channel.session.failed_text is None
 
 
-def test_end_drops_the_failed_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    channel, _store = _failed_turn(tmp_path, monkeypatch)
+def test_end_drops_the_failed_message(tmp_path: Path) -> None:
+    channel, _store = _failed_turn(tmp_path)
 
     channel.session.end()
 
@@ -812,7 +816,7 @@ def test_end_drops_the_failed_message(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_a_configuration_reload_drops_the_failed_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    channel, store = _failed_turn(tmp_path, monkeypatch)
+    channel, store = _failed_turn(tmp_path)
     store.save_secret(TELEGRAM_SECRET, b"token-a")
     state = store.load_app_state()
     state.telegram_allowed_user_id = 42
@@ -826,7 +830,7 @@ def test_a_configuration_reload_drops_the_failed_message(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(channel, "_listen", listen)
-    monkeypatch.setattr("filo.telegram.TelegramBot", lambda token: object())
+    monkeypatch.setattr("filo.telegram.TelegramBot", lambda token, *, transport=None: object())
 
     with pytest.raises(KeyboardInterrupt):
         channel.run()
@@ -835,9 +839,8 @@ def test_a_configuration_reload_drops_the_failed_message(
 
 
 def test_ephemeral_failures_leave_no_trace_on_disk_or_in_the_log(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr("filo.telegram.urlopen", FakeBotApi(_update()))
     disk = MemoryStore(tmp_path)
     state = disk.load_app_state()
     state.telegram_consent_version = CONSENT_VERSION
@@ -852,7 +855,11 @@ def test_ephemeral_failures_leave_no_trace_on_disk_or_in_the_log(
         deletion_epoch=disk.telegram_output_epoch,
     )
     channel = TelegramChannel(
-        TelegramBot("synthetic-token"), session, memory, 42, configuration_store=disk
+        TelegramBot("synthetic-token", transport=FakeBotApi(_update())),
+        session,
+        memory,
+        42,
+        configuration_store=disk,
     )
 
     channel.process_update(_update())
@@ -957,3 +964,71 @@ def test_deepseek_provider_label_uses_canonical_casing(locale: str) -> None:
     assert quota_fail.kind is FailureKind.USAGE_LIMIT
     assert "DeepSeek" in quota_fail.message
     assert "Deepseek" not in quota_fail.message
+
+
+def test_normalize_language_and_session_model_name_edge_cases() -> None:
+    from types import SimpleNamespace
+
+    assert normalize_language("it-IT") == "it"
+    assert normalize_language("IT") == "it"
+    assert normalize_language("en-US") == "en"
+    assert normalize_language(None) == "en"
+    assert PROVIDER_ALIASES["openai-codex"] == "codex"
+
+    # Explicit configured_model on session wins over model object and fallback.
+    assert (
+        session_model_name(
+            SimpleNamespace(
+                configured_model="local:foo",
+                model=SimpleNamespace(system="openai", model_name="foo"),
+            ),
+            "openai:gpt-5",
+        )
+        == "local:foo"
+    )
+    # String model on session is returned verbatim.
+    assert (
+        session_model_name(SimpleNamespace(model="codex:gpt-6.2-sol"), "openai:gpt-5")
+        == "codex:gpt-6.2-sol"
+    )
+    # Colon tags (ollama / openrouter) keep system prefix.
+    assert (
+        session_model_name(
+            SimpleNamespace(model=SimpleNamespace(system="ollama", model_name="qwen3:8b")),
+            "openai:gpt-5",
+        )
+        == "ollama:qwen3:8b"
+    )
+    assert (
+        session_model_name(
+            SimpleNamespace(
+                model=SimpleNamespace(system="openrouter", model_name="org/model:free")
+            ),
+            "openai:gpt-5",
+        )
+        == "openrouter:org/model:free"
+    )
+    # Matching local: configured_model preserves local: over OpenAI-compatible system.
+    assert (
+        session_model_name(
+            SimpleNamespace(model=SimpleNamespace(system="openai", model_name="qwen3")),
+            "local:qwen3",
+        )
+        == "local:qwen3"
+    )
+    # Already alias-prefixed model_name is not double-prefixed.
+    assert (
+        session_model_name(
+            SimpleNamespace(model=SimpleNamespace(system="anthropic", model_name="anthropic:c5")),
+        )
+        == "anthropic:c5"
+    )
+    # Test/function models fall back to configured_model.
+    assert (
+        session_model_name(
+            SimpleNamespace(model=SimpleNamespace(system="function", model_name="function:test")),
+            "codex:gpt-6.2-sol",
+        )
+        == "codex:gpt-6.2-sol"
+    )
+    assert session_model_name(SimpleNamespace()) is None

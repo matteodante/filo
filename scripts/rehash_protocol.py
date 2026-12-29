@@ -58,7 +58,7 @@ def rehash(pack: Path) -> int:
         updated.append(replacement)
 
     if changed:
-        manifest.write_text("".join(updated), encoding="utf-8")
+        manifest.write_text("".join(updated), encoding="utf-8", newline="\n")
     return changed
 
 

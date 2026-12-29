@@ -213,10 +213,6 @@ class Ledger:
         with self._locked():
             return self._spent_unlocked()
 
-    @property
-    def remaining_usd(self) -> float:
-        return self.budget_usd - self.spent_usd
-
     def begin_run(self, command: str, estimate_usd: float) -> str:
         """Refuse a run whose estimate does not fit the remaining budget minus the reserve."""
         with self._locked():

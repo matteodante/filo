@@ -80,6 +80,3 @@ The protocol pack contains original project text plus bibliographic titles and l
 WHO and NICE pages. It does not distribute their publications, scripts, images, logos, or copied
 recommendation text. Those materials remain subject to the owners' terms. Do not add substantive
 WHO or NICE content to prompts or distributable protocol files without a specific licensing review.
-
-The evidence behind this notice is recorded in
-[`docs/research/third-party-licensing-2026-07-23.md`](docs/research/third-party-licensing-2026-07-23.md).

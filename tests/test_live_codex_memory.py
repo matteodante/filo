@@ -179,7 +179,7 @@ def test_configured_codex_longitudinal_memory(tmp_path: Path) -> None:
                 "confirmed_hypothesis_count": sum(
                     item.origin is ClaimOrigin.AGENT_HYPOTHESIS
                     and item.fit is ClaimFit.FITS
-                    and item.kind in {MemoryKind.PATTERN, MemoryKind.HYPOTHESIS}
+                    and item.kind is MemoryKind.HYPOTHESIS
                     for item in items
                 ),
                 "evidence_preserved": bool(items) and all(item.evidence for item in items),

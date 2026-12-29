@@ -37,7 +37,6 @@ from pydantic_ai import Embedder, ModelMessage, ModelMessagesTypeAdapter
 from filo._fs import restrict_owner_only
 
 SESSION_GAP = timedelta(hours=8)
-LOCAL_OLLAMA_EMBEDDINGS_URL = "http://localhost:11434/v1"
 # Filo stores start their own schema lineage at filo-1. Every later schema change raises the
 # generation and adds the step that brings a store from the previous one to it.
 SCHEMA_GENERATION = 2
@@ -53,7 +52,6 @@ ShortText = Annotated[str, Field(min_length=1, max_length=500)]
 # the store, so it can decrypt and re-encrypt payloads, and the connection holding the exclusive
 # migration transaction; it must not commit.
 MIGRATIONS: dict[int, Callable[[MemoryStore, sqlite3.Connection], None]] = {}
-LEGACY_THERAPIST_DATABASE = "thera.db"
 SCHEMA_STATEMENTS = """
 CREATE TABLE IF NOT EXISTS state (
     name TEXT PRIMARY KEY, payload BLOB NOT NULL,
@@ -99,9 +97,9 @@ CREATE TABLE IF NOT EXISTS wellbeing_checks (
 """
 DEFAULT_STALE_HYPOTHESIS_DAYS = 180
 BUSY_TIMEOUT_SECONDS = 10.0
-# Calibrated for Qwen3-Embedding-0.6B on 384 synthetic Italian/English query-memory pairs
-# (scripts/calibrate_semantic_floor.py): 0.20 let 90% of unrelated pairs through, 0.40 lets 4%
-# through while keeping 67% of related pairs. Ranking then keeps only the top items above it.
+# Calibrated for Qwen3-Embedding-0.6B on 384 synthetic Italian/English query-memory pairs:
+# 0.20 let 90% of unrelated pairs through, 0.40 lets 4% through while keeping 67% of related
+# pairs. Ranking then keeps only the top items above it.
 MIN_SEMANTIC_RELEVANCE = 0.4
 # Rounds are the primary memory and score lower than claims for the same meaning, most of all
 # across languages. On the W0.6 retrieval benchmark (docs/evidence/offline-instruments-2026-10.md)
@@ -139,9 +137,6 @@ CONSOLIDATION_CLAIM_LIMIT = 50
 # Decrypted round text is cached only for recently used rounds; scans that touch the whole
 # archive (forgetting, quote lookup) decrypt as they go and keep nothing.
 ROUND_TEXT_CACHE_SIZE = 1_024
-# Rounds whose text is read for lexical scoring in one retrieval: the best semantic matches plus
-# the most recent ones. Everything else is ranked by its vector alone.
-ROUND_LEXICAL_CANDIDATES = 200
 
 
 def _now() -> datetime:
@@ -680,7 +675,7 @@ class ContextExcerpt(StrictModel):
     lexical_relevance: float = 0.0
 
 
-class CaseContextEnvelope(StrictModel):
+class CaseContextResult(StrictModel):
     schema_version: int = 3
     today: str | None = None
     latest_session: ContextSession | None = None
@@ -701,10 +696,6 @@ class CaseContextEnvelope(StrictModel):
     relevant_excerpts: list[ContextExcerpt] = Field(default_factory=list)
 
 
-class CaseContextResult(CaseContextEnvelope):
-    pass
-
-
 class _ForgottenTopicEntry(StrictModel):
     """One forgotten-topic tombstone bounded to records created at or before its request."""
 
@@ -717,8 +708,6 @@ class _ForgottenTopicEntry(StrictModel):
 class _ForgottenTopicsState(StrictModel):
     """Encrypted tombstone record for forgotten topics and semantic anchors."""
 
-    terms: list[str] = Field(default_factory=list)
-    anchors: dict[str, list[str]] = Field(default_factory=dict)
     entries: list[_ForgottenTopicEntry] = Field(default_factory=list)
 
 
@@ -877,13 +866,6 @@ class _VectorTable:
             return None
         return self.matrix[row]
 
-    def max_similarity(self, anchors: np.ndarray) -> dict[str, float]:
-        if not self.ids or anchors.size == 0 or self.matrix.shape[1] != anchors.shape[1]:
-            return {}
-        similarities = self.matrix[: len(self.ids)] @ anchors.T
-        maxima = similarities.max(axis=1)
-        return dict(zip(self.ids, maxima.tolist(), strict=True))
-
 
 class _TokenIndex:
     """In-RAM inverted token index for BM25 over active rounds (never persisted to SQLite)."""
@@ -990,11 +972,9 @@ class MemoryStore:
         if (
             embedding_model
             and embedder is None
-            and not embedding_model.startswith(("sentence-transformers:", "ollama:"))
+            and not embedding_model.startswith("sentence-transformers:")
         ):
             raise ValueError("Semantic memory requires a local embedding model.")
-        if embedding_model and embedding_model.startswith("ollama:"):
-            os.environ["OLLAMA_BASE_URL"] = LOCAL_OLLAMA_EMBEDDINGS_URL
         self._ephemeral = ephemeral
         self._ephemeral_database: sqlite3.Connection | None = None
         # PydanticAI runs synchronous tools in worker threads; the one in-memory connection is
@@ -1026,12 +1006,6 @@ class MemoryStore:
             self._ephemeral_database.execute("PRAGMA secure_delete = ON")
         else:
             self.directory = directory or Path.home() / ".filo"
-            if (self.directory / LEGACY_THERAPIST_DATABASE).exists():
-                # Checked before mkdir, chmod, or key access so a Therapist store stays untouched.
-                raise MemoryError(
-                    "This directory holds a Therapist store, which Filo never reads or modifies. "
-                    "Use a new data directory."
-                )
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             restrict_owner_only(self.directory, is_dir=True)
             self.database_path = self.directory / "filo.db"
@@ -1109,11 +1083,6 @@ class MemoryStore:
             raise MemoryError(
                 "This data store uses an unknown or newer schema. Use the Filo version that "
                 "wrote it, or a new data directory."
-            )
-        if _predates_w2_5(database, tables):
-            raise MemoryError(
-                "This data store is a Filo development store from before W2.5, whose layout the "
-                "unreleased filo-1 schema has since dropped. Use a fresh data directory."
             )
         if generation < SCHEMA_GENERATION:
             self._migrate(database, generation)
@@ -2170,7 +2139,7 @@ class MemoryStore:
             dict.fromkeys(_normalized(term) for term in (topic_terms or []) if _normalized(term))
         )
         for term in cleaned_terms:
-            if len(term) < 2 or not _tokens(term):
+            if len(term) < 2 or not tokenize(term):
                 raise ValueError("Each topic term to forget must name a concrete word or phrase.")
             if not (
                 _supported_quote(term, evidence_text)
@@ -2305,20 +2274,6 @@ class MemoryStore:
         before_message_id: int | None = None,
         before_at: str | None = None,
     ) -> None:
-        state = self._load_forgotten_topics()
-        changed = False
-        if not state.entries and (state.terms or state.anchors):
-            # Preserve pre-cutoff legacy tombstones as unbounded entries before appending new ones.
-            state.entries.append(
-                _ForgottenTopicEntry(
-                    terms=list(state.terms),
-                    anchors={model: list(values) for model, values in state.anchors.items()},
-                    before_message_id=None,
-                    before_at=None,
-                )
-            )
-            changed = True
-        existing_folded = {term.casefold() for term in state.terms}
         entry_terms: list[str] = []
         entry_terms_folded: set[str] = set()
         for term in terms:
@@ -2326,10 +2281,6 @@ class MemoryStore:
             if folded not in entry_terms_folded:
                 entry_terms.append(term)
                 entry_terms_folded.add(folded)
-            if folded not in existing_folded:
-                state.terms.append(term)
-                existing_folded.add(folded)
-                changed = True
         unique_anchors = list(dict.fromkeys(_normalized(text) for text in anchor_texts if text))
         entry_anchors: dict[str, list[str]] = {}
         if unique_anchors and self._embedder is not None and self._embedding_model:
@@ -2337,8 +2288,6 @@ class MemoryStore:
                 embeddings = self._embedder.embed_documents_sync(unique_anchors).embeddings
             except Exception:
                 embeddings = []
-            model_anchors = state.anchors.setdefault(self._embedding_model, [])
-            existing_b64 = set(model_anchors)
             encoded_for_entry: list[str] = []
             for vector in embeddings:
                 unit = _unit(vector)
@@ -2347,24 +2296,20 @@ class MemoryStore:
                 encoded = base64.b64encode(unit.astype("<f2").tobytes()).decode("ascii")
                 if encoded not in encoded_for_entry:
                     encoded_for_entry.append(encoded)
-                if encoded not in existing_b64:
-                    model_anchors.append(encoded)
-                    existing_b64.add(encoded)
-                    changed = True
             if encoded_for_entry:
                 entry_anchors[self._embedding_model] = encoded_for_entry
-        if entry_terms or entry_anchors:
-            state.entries.append(
-                _ForgottenTopicEntry(
-                    terms=entry_terms,
-                    anchors=entry_anchors,
-                    before_message_id=before_message_id,
-                    before_at=before_at,
-                )
+        if not entry_terms and not entry_anchors:
+            return
+        state = self._load_forgotten_topics()
+        state.entries.append(
+            _ForgottenTopicEntry(
+                terms=entry_terms,
+                anchors=entry_anchors,
+                before_message_id=before_message_id,
+                before_at=before_at,
             )
-            changed = True
-        if changed:
-            self._write_state("forgotten_topics", state.model_dump_json().encode())
+        )
+        self._write_state("forgotten_topics", state.model_dump_json().encode())
 
     def _decode_anchor_matrix(self, anchors_by_model: dict[str, list[str]]) -> np.ndarray | None:
         if not self._embedding_model:
@@ -2389,18 +2334,8 @@ class MemoryStore:
 
     def _forgotten_filter(self) -> _ForgottenFilter:
         state = self._load_forgotten_topics()
-        entries = list(state.entries)
-        if not entries and (state.terms or state.anchors):
-            entries = [
-                _ForgottenTopicEntry(
-                    terms=list(state.terms),
-                    anchors=state.anchors,
-                    before_message_id=None,
-                    before_at=None,
-                )
-            ]
         rules: list[_ForgottenRule] = []
-        for entry in entries:
+        for entry in state.entries:
             matrix = self._decode_anchor_matrix(entry.anchors)
             if not entry.terms and matrix is None:
                 continue
@@ -3068,12 +3003,10 @@ class MemoryStore:
             query,
             query_vector,
             app_state.pending_intervention_id,
-            allow_index_write=allow_index_write,
-            pinned=set(unreviewed_prior_agreed),
-            query_entities=query_entities,
-            forgotten=forgotten,
             items=visible_interventions,
             scores=intervention_scores,
+            pinned=set(unreviewed_prior_agreed),
+            query_entities=query_entities,
             now=current,
         )
         interventions.sort(
@@ -3251,45 +3184,13 @@ class MemoryStore:
         query_vector: np.ndarray | None,
         pending_id: str | None,
         *,
-        allow_index_write: bool,
+        items: list[InterventionRecord],
+        scores: dict[str, float],
         pinned: set[str] | None = None,
         query_entities: set[str] | None = None,
-        forgotten: _ForgottenFilter | None = None,
-        items: list[InterventionRecord] | None = None,
-        scores: dict[str, float] | None = None,
         now: datetime | None = None,
     ) -> list[ContextIntervention]:
-        active_filter = forgotten or _ForgottenFilter()
-        if items is None:
-            raw_items = self.list_interventions(active_only=True)
-            texts = {item.id: _intervention_text(item) for item in raw_items}
-            hashes = {entity_id: self._content_hash(text) for entity_id, text in texts.items()}
-            if scores is None:
-                scores = self._semantic_scores(
-                    query_vector,
-                    "intervention",
-                    hashes,
-                    lambda ids: {entity_id: texts[entity_id] for entity_id in ids},
-                    allow_index_write=allow_index_write,
-                )
-            if query_vector is None and active_filter.has_anchors:
-                self._load_indexed_vectors("intervention", hashes)
-            items = [
-                item
-                for item in raw_items
-                if not (
-                    active_filter.active
-                    and self._is_intervention_forgotten(
-                        item, texts[item.id], hashes[item.id], active_filter
-                    )
-                )
-            ]
-        else:
-            texts = {item.id: _intervention_text(item) for item in items}
-            if scores is None:
-                scores = self._semantic_text_scores(
-                    query_vector, "intervention", texts, allow_index_write=allow_index_write
-                )
+        texts = {item.id: _intervention_text(item) for item in items}
         bm25, matched, dfs, total = _bm25_scores(
             query, {item.id: _token_list(texts[item.id]) for item in items}
         )
@@ -3828,7 +3729,7 @@ class MemoryStore:
         allowed_ids = {rid for rid in refs if rid not in blocked_by_anchor}
         if not allowed_ids:
             return []
-        query_tokens = _tokens(query)
+        query_tokens = tokenize(query)
         entities = query_entities if query_entities is not None else _named_tokens(query)
         with self._cache_lock:
             bm25_scores, matched_terms, dfs, total_docs = self._round_token_index.score(
@@ -4432,7 +4333,7 @@ class MemoryStore:
                     created_at=ref.created_at,
                     user=user,
                     assistant=assistant,
-                    tokens=frozenset(_tokens(f"{user}\n{assistant}")),
+                    tokens=frozenset(tokenize(f"{user}\n{assistant}")),
                 )
 
     def _cached_rounds(self, refs: list[_RoundRef]) -> dict[int, _Round]:
@@ -4589,20 +4490,18 @@ class MemoryStore:
                     self._query_vector_cache.popitem(last=False)
         return vector
 
-    def _load_indexed_vectors(self, entity_type: str, expected: dict[str, str]) -> None:
-        """Load existing SQLite vectors for ``expected`` into RAM without a query vector."""
-        if not self._embedding_model or not expected:
-            return
-        with self._cache_lock:
-            generation = self._cache_generation
-            table = self._vector_tables.setdefault(entity_type, _VectorTable())
-            for entity_id, content_hash in expected.items():
-                if entity_id in table.hashes and table.hashes[entity_id] != content_hash:
-                    table.remove(entity_id)
-            missing = [item for item in expected if item not in table.rows]
-            capacity = len(table.ids) + len(missing)
-        if not missing:
-            return
+    def _fetch_indexed_vectors(
+        self,
+        entity_type: str,
+        table: _VectorTable,
+        expected: dict[str, str],
+        missing: list[str],
+        capacity: int,
+        *,
+        generation: int,
+    ) -> set[str]:
+        """Batch-load existing filo-2 float16 vectors from SQLite straight into ``table``."""
+        found: set[str] = set()
         for start in range(0, len(missing), 500):
             batch = missing[start : start + 500]
             with self._connect() as database:
@@ -4617,29 +4516,33 @@ class MemoryStore:
                 if expected[entity_id] != content_hash:
                     continue
                 raw = self._decrypt(payload, aad=_aad("semantic_index", entity_type, entity_id))
-                unit: np.ndarray | None = None
-                if len(raw) == dimensions * 2:
-                    unit = _unit(np.frombuffer(raw, dtype="<f2").astype(np.float32))
-                elif len(raw) == dimensions * 4:
-                    unit = _unit(np.frombuffer(raw, dtype="<f4"))
+                # Packed little-endian float16 (filo-2); unexpected byte lengths re-embed.
+                if len(raw) != dimensions * 2:
+                    continue
+                unit = _unit(np.frombuffer(raw, dtype="<f2").astype(np.float32))
                 if unit is not None:
                     batch_loaded[entity_id] = unit
+            # Straight into the matrix, so a cold start never holds the vectors twice.
             self._put_vectors(table, expected, batch_loaded, capacity, generation=generation)
+            found.update(batch_loaded)
+        return found
 
-    def _semantic_text_scores(
-        self,
-        query_vector: np.ndarray | None,
-        entity_type: str,
-        texts: dict[str, str],
-        *,
-        allow_index_write: bool,
-    ) -> dict[str, float]:
-        return self._semantic_scores(
-            query_vector,
-            entity_type,
-            {entity_id: self._content_hash(text) for entity_id, text in texts.items()},
-            lambda ids: {entity_id: texts[entity_id] for entity_id in ids},
-            allow_index_write=allow_index_write,
+    def _load_indexed_vectors(self, entity_type: str, expected: dict[str, str]) -> None:
+        """Load existing SQLite vectors for ``expected`` into RAM without a query vector."""
+        if not self._embedding_model or not expected:
+            return
+        with self._cache_lock:
+            generation = self._cache_generation
+            table = self._vector_tables.setdefault(entity_type, _VectorTable())
+            for entity_id, content_hash in expected.items():
+                if entity_id in table.hashes and table.hashes[entity_id] != content_hash:
+                    table.remove(entity_id)
+            missing = [item for item in expected if item not in table.rows]
+            capacity = len(table.ids) + len(missing)
+        if not missing:
+            return
+        self._fetch_indexed_vectors(
+            entity_type, table, expected, missing, capacity, generation=generation
         )
 
     def _semantic_scores(
@@ -4671,34 +4574,10 @@ class MemoryStore:
                     table.remove(entity_id)
                 missing = [item for item in expected if item not in table.rows]
                 capacity = len(table.ids) + len(missing)
-            found: set[str] = set()
             loaded: dict[str, np.ndarray] = {}
-            for start in range(0, len(missing), 500):
-                batch = missing[start : start + 500]
-                with self._connect() as database:
-                    rows = database.execute(
-                        "SELECT entity_id, content_hash, dimensions, payload FROM semantic_index "
-                        "WHERE model = ? AND entity_type = ? AND entity_id IN "
-                        f"({','.join('?' for _ in batch)})",
-                        (self._embedding_model, entity_type, *batch),
-                    ).fetchall()
-                batch_loaded: dict[str, np.ndarray] = {}
-                for entity_id, content_hash, dimensions, payload in rows:
-                    if expected[entity_id] != content_hash:
-                        continue
-                    raw = self._decrypt(payload, aad=_aad("semantic_index", entity_type, entity_id))
-                    # Packed little-endian float16 (filo-2) or legacy float32; any other layout
-                    # is rebuilt below.
-                    unit: np.ndarray | None = None
-                    if len(raw) == dimensions * 2:
-                        unit = _unit(np.frombuffer(raw, dtype="<f2").astype(np.float32))
-                    elif len(raw) == dimensions * 4:
-                        unit = _unit(np.frombuffer(raw, dtype="<f4"))
-                    if unit is not None:
-                        batch_loaded[entity_id] = unit
-                # Straight into the matrix, so a cold start never holds the vectors twice.
-                self._put_vectors(table, expected, batch_loaded, capacity, generation=generation)
-                found.update(batch_loaded)
+            found = self._fetch_indexed_vectors(
+                entity_type, table, expected, missing, capacity, generation=generation
+            )
             embed = [item for item in missing if item not in found][:embed_limit]
             if embed:
                 texts = texts_for(embed)
@@ -5302,7 +5181,7 @@ def _context_claim_score(item: ContextClaim) -> float:
 _UNSPACED_SCRIPT = re.compile("[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0e7f]")
 # Compact bilingual EN/IT function-word stopwords: removes high-frequency glue words while
 # keeping short content nouns/entities such as "dad", "mom", "job", "age", "ore", "zio".
-_STOPWORDS = frozenset(
+STOPWORDS = frozenset(
     {
         # English function words
         "a",
@@ -5328,6 +5207,7 @@ _STOPWORDS = frozenset(
         "under",
         "about",
         "after",
+        "again",
         "before",
         "between",
         "through",
@@ -5406,17 +5286,26 @@ _STOPWORDS = frozenset(
         "mine",
         "all",
         "any",
+        "anymore",
         "both",
         "each",
         "more",
         "most",
+        "one",
         "some",
         "such",
         "only",
+        "please",
+        "really",
+        "same",
+        "thing",
+        "things",
+        "true",
         "very",
         "just",
         "also",
         "too",
+        "yes",
         "don",
         "doesn",
         "didn",
@@ -5482,6 +5371,7 @@ _STOPWORDS = frozenset(
         "fra",
         "ed",
         "od",
+        "oppure",
         "ma",
         "però",
         "se",
@@ -5599,7 +5489,7 @@ def _token_list(text: str) -> list[str]:
     tokens = [
         token
         for token in re.findall(r"\w+", normalized)
-        if len(token) >= 2 and token not in _STOPWORDS
+        if len(token) >= 2 and token not in STOPWORDS
     ]
     if _UNSPACED_SCRIPT.search(normalized):
         characters = "".join(
@@ -5611,19 +5501,12 @@ def _token_list(text: str) -> list[str]:
     return tokens
 
 
-def _tokens(text: str) -> set[str]:
+def tokenize(text: str) -> set[str]:
     return set(_token_list(text))
 
 
 def _lexical_score(query: str, text: str) -> int:
-    return len(_tokens(query) & _tokens(text))
-
-
-def _hybrid_text_score(query: str, text: str, semantic_score: float | None) -> float:
-    lexical = min(_lexical_score(query, text), 3) / 3
-    if semantic_score is None:
-        return lexical
-    return (0.7 * max(0.0, semantic_score)) + (0.3 * lexical)
+    return len(tokenize(query) & tokenize(text))
 
 
 def _bm25_scores[KeyT](
@@ -5631,7 +5514,7 @@ def _bm25_scores[KeyT](
 ) -> tuple[dict[KeyT, float], dict[KeyT, set[str]], dict[str, int], int]:
     """Compute Okapi BM25 scores over an in-memory candidate mapping."""
     total_docs = len(docs)
-    query_tokens = _tokens(query)
+    query_tokens = tokenize(query)
     if not total_docs or not query_tokens:
         return {}, {}, {}, total_docs
     tfs: dict[KeyT, Counter[str]] = {doc_id: Counter(tokens) for doc_id, tokens in docs.items()}
@@ -5883,7 +5766,7 @@ def _claim_named_tokens(value: str) -> set[str]:
         if token in _NAMED_IGNORED:
             continue
         folded = token.casefold()
-        if folded in _STOPWORDS or folded.split("'", 1)[0] == "i":
+        if folded in STOPWORDS or folded.split("'", 1)[0] == "i":
             continue
         names.add(folded)
     return names
@@ -5899,7 +5782,7 @@ def _named_tokens(value: str) -> set[str]:
         if token in _NAMED_IGNORED:
             continue
         folded = token.casefold()
-        if folded in _STOPWORDS or folded.split("'", 1)[0] == "i":
+        if folded in STOPWORDS or folded.split("'", 1)[0] == "i":
             continue
         if _SENTENCE_START.search(value[: match.start()]) and (
             not single_word or folded in _NON_ENTITY_SINGLE_WORDS
@@ -6163,20 +6046,14 @@ def _elapsed(delta: timedelta) -> str:
     return "less than a minute"
 
 
-def _is_relevant(
-    lexical_overlap: int, semantic: float | None, floor: float = MIN_SEMANTIC_RELEVANCE
-) -> bool:
-    return (semantic is not None and semantic >= floor) or lexical_overlap >= MIN_LEXICAL_OVERLAP
-
-
 def _carries(wording: str, text: str) -> bool:
     """Whether text repeats a wording, verbatim or with most of its content words."""
     if _supported_quote(wording, text):
         return True
-    wanted = _tokens(wording)
+    wanted = tokenize(wording)
     if len(wanted) < 3:
         return False
-    return len(wanted & _tokens(text)) / len(wanted) >= ROUND_CARRY_COVERAGE
+    return len(wanted & tokenize(text)) / len(wanted) >= ROUND_CARRY_COVERAGE
 
 
 _MONTHS = {
@@ -6345,28 +6222,6 @@ def _require_quoted_time(expression: TimeExpression, evidence: str, message_time
     problem = time_expression_problem(expression, evidence, message_time)
     if problem:
         raise ValueError(problem)
-
-
-def _predates_w2_5(database: sqlite3.Connection, tables: set[str]) -> bool:
-    """Whether a filo-1 store holds layout W2.5 removed; checked before anything is changed.
-
-    Only plaintext columns are read: the split arm's marker table, the removed claim kinds, and
-    index rows of the per-message entity that rounds replaced earlier in filo-1.
-    """
-    if "pending_extractions" in tables:
-        return True
-    if (
-        "memory_items" in tables
-        and database.execute(
-            "SELECT 1 FROM memory_items WHERE kind IN ('fact', 'event') LIMIT 1"
-        ).fetchone()
-    ):
-        return True
-    return "semantic_index" in tables and bool(
-        database.execute(
-            "SELECT 1 FROM semantic_index WHERE entity_type = 'message' LIMIT 1"
-        ).fetchone()
-    )
 
 
 def _schema_generation(marker: bytes | None) -> int | None:

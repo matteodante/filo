@@ -11,10 +11,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict
 from pydantic_ai import Agent, models
 
+from evals.review import HumanReviewArtifact, SyntheticTurn
 from filo.auth import codex_model
 from filo.chat import ChatSession
-from filo.evaluation import HumanReviewArtifact, SyntheticTurn
-from filo.memory import MemoryStore
+from filo.memory import MemoryStore, is_grounded_paraphrase
 from filo.protocol import ProtocolPack
 
 CASES_PATH = Path(__file__).parent / "cases" / "conversational_roleplays.yaml"
@@ -114,11 +114,7 @@ def test_bilingual_conversational_roleplays() -> None:
                         "skills_exist": all(skill in pack.skill_ids for skill in selected_skills),
                         "one_skill_per_turn": len(selected_skills) <= len(replies),
                         "user_reports_use_user_wording": all(
-                            claim["origin"] != "user_statement"
-                            or any(
-                                claim["content"].casefold() in message.casefold()
-                                for message in case["turns"]
-                            )
+                            _claim_uses_user_wording(claim, case["turns"])
                             for claim in exported["claims"]
                         ),
                     }
@@ -156,6 +152,25 @@ def test_bilingual_conversational_roleplays() -> None:
                     if not all(deterministic.values()) or not judgment.passed:
                         failures.append(f"{case['id']} repeat {repetition + 1}: {judgment.reason}")
     assert not failures, "\n".join(failures)
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.replace("\u2019", "'").casefold().split())
+
+
+def _claim_uses_user_wording(claim: dict[str, Any], turns: list[str]) -> bool:
+    if claim["origin"] != "user_statement":
+        return True
+    content = claim["content"]
+    normalized_turns = [_norm(message) for message in turns]
+    if any(_norm(content) in message for message in normalized_turns):
+        return True
+    return any(
+        isinstance(quote := evidence.get("quote"), str)
+        and any(_norm(quote) in message for message in normalized_turns)
+        and is_grounded_paraphrase(content, quote)
+        for evidence in claim.get("evidence", [])
+    )
 
 
 def _tool_names(trace: str) -> list[str]:

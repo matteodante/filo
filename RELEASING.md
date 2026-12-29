@@ -84,10 +84,10 @@ Use [docs/compliance-assessment-brief.md](docs/compliance-assessment-brief.md) w
 becomes proportionate, [docs/dpia-screening.md](docs/dpia-screening.md) for the data-protection
 screening, and [docs/article-50-assessment.md](docs/article-50-assessment.md) for the transparency
 record.
-Use [docs/release-readiness-2026-08-04.md](docs/release-readiness-2026-08-04.md) for the evidence
-of the Therapist releases, the October 2026 measurements in
-[docs/evidence/](docs/evidence/results-2026-10.md) for the Filo code, and the AGENTS.md open work as
-the current open-blocker record.
+Use the October 2026 measurements in [docs/evidence/results-2026-10.md](docs/evidence/results-2026-10.md)
+and [docs/evidence/offline-instruments-2026-10.md](docs/evidence/offline-instruments-2026-10.md)
+(historical Therapist release records remain in Git history), and the AGENTS.md open work as the
+current open-blocker record.
 
 ## Accepted alpha governance risks
 
@@ -100,25 +100,6 @@ Before every direct push, run the proportionate local checks. After the push, in
 commit's GitHub CI and CodeQL results before tagging. Never describe the release as independently
 reviewed, protected by multi-person governance, continuously recoverable, or able to accept
 confidential conduct cases. Reassess these constraints before broader promotion or material growth.
-
-## First release under the Filo name
-
-The installers pin a tag, and every tag up to `v0.3.1` ships the Therapist package and the `thera`
-command. The first Filo release therefore moves the installer pin and the public install path
-together:
-
-0. The GitHub repository is renamed from `therapist` to `filo`. On release day, confirm that
-   `https://github.com/matteodante/therapist` redirects and that
-   `https://raw.githubusercontent.com/matteodante/filo/main/install.sh` resolves.
-1. Bump the version in `pyproject.toml`, `src/filo/__init__.py`, `install.sh`, and `install.ps1`.
-2. Restore the one-line bootstrap commands in the README `Install` section, replacing the checkout
-   installation.
-
-   Make steps 1 and 2 in one change. Merge it only after the live gates pass on its branch, and
-   tag the merge commit right away: until the tag exists, the README bootstrap on `main` points at
-   a tag that is not there yet and stops with a download error.
-3. After publication, run the bootstrap from `main` on a clean account and confirm it installs
-   `filo` before announcing the release.
 
 ## Version and tag policy
 
@@ -173,8 +154,8 @@ in a fresh isolated tool environment:
 ```bash
 shasum -a 256 dist/*
 uv export --frozen --no-dev --no-emit-project --no-hashes |
-  grep -v "^torch==.*sys_platform != 'linux'" >/tmp/filo-constraints.txt
-# On Linux, also pass --torch-backend cpu: a wheel carries no [tool.uv.sources].
+  grep -v "^torch==.*sys_platform == 'darwin'" >/tmp/filo-constraints.txt
+# On Linux and Windows, also pass --torch-backend cpu: a wheel carries no [tool.uv.sources].
 uv tool install --force --python 3.12 --constraints /tmp/filo-constraints.txt dist/*.whl
 "$(uv tool dir --bin)/filo" protocol validate
 "$(uv tool dir --bin)/filo" doctor

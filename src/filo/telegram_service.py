@@ -8,9 +8,9 @@ import json
 import os
 import plistlib
 import re
+import secrets
 import subprocess
 import sys
-import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping
@@ -19,20 +19,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from filo._fs import atomic_write_text, restrict_owner_only
+from filo._fs import atomic_write_bytes, atomic_write_text, restrict_owner_only
 
 SERVICE_LABEL = "io.github.matteodante.filo.telegram"
 SYSTEMD_UNIT = "filo-telegram.service"
 WINDOWS_TASK = "Filo Telegram"
 WINDOWS_ENV_FILE = "filo-telegram-env.json"
-WINDOWS_LAUNCHER = "filo-telegram-launcher.cmd"
 LOG_FILE_NAME = "filo-telegram.log"
 BACKGROUND_LOG_FLAG = "--background-log"
-# Therapist, the product's earlier name, installed its listener under these names. An upgrade
-# leaves it running, and two listeners on one bot make each other fail.
-LEGACY_LAUNCHD_PLIST = "io.github.matteodante.therapist.telegram.plist"
-LEGACY_SYSTEMD_UNIT = "therapist-telegram.service"
-LEGACY_WINDOWS_TASK = "Therapist Telegram"
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 _TASK_XML_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
@@ -102,7 +96,7 @@ def install(
         }
         if environment:
             payload["EnvironmentVariables"] = dict(environment)
-        _atomic_write(path, plistlib.dumps(payload))
+        atomic_write_bytes(path, plistlib.dumps(payload))
         _run(runner, ["launchctl", "bootstrap", domain, str(path)])
         return path
     if platform.startswith("linux"):
@@ -124,7 +118,7 @@ def install(
             "[Install]\n"
             "WantedBy=default.target\n"
         )
-        _atomic_write(path, unit.encode())
+        atomic_write_bytes(path, unit.encode())
         _run(runner, ["systemctl", "--user", "daemon-reload"])
         _run(runner, ["systemctl", "--user", "enable", "--now", SYSTEMD_UNIT])
         return path
@@ -145,11 +139,10 @@ def install(
             )
         else:
             env_path.unlink(missing_ok=True)
-        with suppress(OSError):
-            (data_dir / WINDOWS_LAUNCHER).unlink(missing_ok=True)
         xml_bytes = _windows_task_xml(command, data_dir)
-        xml_path = _write_temp_file(data_dir, xml_bytes, prefix=".filo-task-", suffix=".xml")
+        xml_path = data_dir / f".filo-task-{secrets.token_hex(8)}.xml"
         try:
+            atomic_write_bytes(xml_path, xml_bytes)
             _run(
                 runner,
                 [
@@ -202,22 +195,16 @@ def uninstall(
             )
     elif platform.startswith("win"):
         env_file = _windows_data_file(WINDOWS_ENV_FILE, data_dir=data_dir, home=home, runner=runner)
-        launcher = _windows_data_file(WINDOWS_LAUNCHER, data_dir=data_dir, home=home, runner=runner)
         current = status(platform=platform, home=resolved_home, runner=runner)
         if not current.installed:
-            if data_dir is not None:
-                if env_file is not None:
-                    env_file.unlink(missing_ok=True)
-                if launcher is not None:
-                    launcher.unlink(missing_ok=True)
+            if data_dir is not None and env_file is not None:
+                env_file.unlink(missing_ok=True)
             return False
         if current.running:
             _stop_windows_task(platform=platform, runner=runner)
         _run(runner, ["schtasks.exe", "/Delete", "/TN", WINDOWS_TASK, "/F"])
         if env_file is not None:
             env_file.unlink(missing_ok=True)
-        if launcher is not None:
-            launcher.unlink(missing_ok=True)
         return True
     else:
         raise TelegramServiceError(
@@ -255,31 +242,28 @@ def restart(
         )
 
 
-def legacy_definition(
-    *,
-    platform: str = sys.platform,
-    home: Path | None = None,
-    runner: Runner = subprocess.run,
-) -> Path | str | None:
-    """The Therapist listener definition still installed on this machine, if any."""
-    home = home or Path.home()
-    if platform == "darwin":
-        path = home / "Library" / "LaunchAgents" / LEGACY_LAUNCHD_PLIST
-        return path if path.exists() else None
-    if platform.startswith("linux"):
-        path = home / ".config" / "systemd" / "user" / LEGACY_SYSTEMD_UNIT
-        return path if path.exists() else None
-    if platform.startswith("win"):
-        try:
-            result = runner(
-                ["schtasks.exe", "/Query", "/TN", LEGACY_WINDOWS_TASK],
-                capture_output=True,
-                text=True,
-            )
-        except OSError:
-            return None
-        return f"Task Scheduler: {LEGACY_WINDOWS_TASK}" if result.returncode == 0 else None
-    return None
+def load_windows_env_file(path: Path) -> dict[str, str]:
+    """Read validated non-secret environment entries from a Windows service env file."""
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    validated: dict[str, str] = {}
+    for key, value in payload.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        if not value or any(character in f"{key}{value}" for character in "\0\r\n"):
+            continue
+        if not _ENV_NAME_RE.fullmatch(key):
+            continue
+        if _is_secret_env_name(key) or _has_url_credentials_or_query(value):
+            continue
+        validated[key] = value
+    return validated
 
 
 def linux_linger_status(
@@ -418,46 +402,6 @@ def _run(runner: Runner, command: list[str]) -> None:
     if result.returncode:
         detail = (result.stderr or result.stdout or "unknown error").strip()
         raise TelegramServiceError(f"{command[0]} failed: {detail}")
-
-
-def _write_temp_file(directory: Path, payload: bytes, *, prefix: str, suffix: str) -> Path:
-    """Write bytes to a restricted temporary file in `directory`, flushed and synced."""
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=directory,
-            prefix=prefix,
-            suffix=suffix,
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        restrict_owner_only(tmp_path)
-        created = tmp_path
-        tmp_path = None
-        return created
-    finally:
-        if tmp_path is not None:
-            with suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
-
-
-def _atomic_write(path: Path, payload: bytes) -> None:
-    tmp_path = _write_temp_file(
-        path.parent,
-        payload,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    try:
-        os.replace(tmp_path, path)
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _windows_task_xml(command: list[str], working_directory: Path) -> bytes:

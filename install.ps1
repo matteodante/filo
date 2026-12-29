@@ -120,7 +120,8 @@ try {
 
     Write-Host "Installing Filo..."
     # uv tool install does not read uv.lock, so the tested versions are passed as constraints.
-    # torch stays unpinned outside Linux, where the locked release has no wheel for older Macs.
+    # torch stays unpinned on macOS, where the locked release has no wheel for older Macs; on
+    # Windows --torch-backend cpu resolves the locked CPU build from PyTorch's CPU index.
     $Constraints = Join-Path $TemporaryDirectory "filo-constraints.txt"
     $LockedVersions = & $Uv export --project $ProjectDirectory.FullName --frozen --no-dev `
         --no-emit-project --no-hashes --quiet
@@ -128,9 +129,9 @@ try {
         throw "uv could not read the Filo lockfile."
     }
     $LockedVersions |
-        Where-Object { $_ -notmatch "^torch==.*sys_platform != 'linux'" } |
+        Where-Object { $_ -notmatch "^torch==.*sys_platform == 'darwin'" } |
         Set-Content -LiteralPath $Constraints -Encoding ascii
-    & $Uv tool install --force --python 3.12 --constraints $Constraints $ProjectDirectory.FullName
+    & $Uv tool install --force --python 3.12 --torch-backend cpu --constraints $Constraints $ProjectDirectory.FullName
     if ($LASTEXITCODE -ne 0) {
         throw "uv could not install Filo."
     }

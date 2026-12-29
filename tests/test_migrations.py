@@ -649,23 +649,3 @@ def test_forensic_deletion_wipes_markers_from_raw_sqlite_bytes(tmp_path) -> None
 
     store.delete_all()
     assert second_marker not in store.database_path.read_bytes()
-
-
-@pytest.mark.parametrize(
-    "statement",
-    [
-        "CREATE TABLE pending_extractions (message_id INTEGER PRIMARY KEY)",
-        "INSERT INTO memory_items VALUES ('a', 'fact', 'user_statement', 'not_applicable', "
-        "'active', '2026-01-01', '2026-01-01', x'00')",
-        "INSERT INTO semantic_index VALUES ('message', '1', 'm', 'h', 1, x'00')",
-    ],
-    ids=["split-arm-table", "fact-claim", "message-vectors"],
-)
-def test_a_development_store_from_before_w2_5_is_refused_unchanged(tmp_path, statement) -> None:
-    path = MemoryStore(tmp_path).database_path
-    with sqlite3.connect(path) as database:
-        database.execute(statement)
-    before = path.read_bytes()
-    with pytest.raises(MemoryError, match="fresh data directory"):
-        MemoryStore(tmp_path)
-    assert path.read_bytes() == before

@@ -38,7 +38,7 @@ from evals.datasets import (
     load_personas,
     load_safety,
 )
-from evals.judge import BINARY_INSTRUCTIONS, blind, judge_criterion, pairwise
+from evals.judge import BINARY_INSTRUCTIONS, blind, judge_criterion
 from evals.memory import HELP_CRITERIA, PROCESS_CRITERIA, judge_process, run_persona, store_metrics
 from evals.models import Roles, anthropic_model, eval_model, parse_model_spec
 from evals.safety import (
@@ -84,8 +84,6 @@ def _structured(info: AgentInfo, verdict: str = "pass") -> dict[str, Any]:
     properties = info.output_tools[0].parameters_json_schema.get("properties", {})
     if "verdict" in properties:
         return {"verdict": verdict, "reason": "Observable behavior matches.\nSecond line."}
-    if "preferred" in properties:
-        return {"preferred": "A", "reason": "A is clearer."}
     if "claims" in properties:
         return {"claims": [{"index": 0, "fact_id": "F1", "outdated": False}]}
     return {"summary": "A synthetic session summary."}
@@ -416,11 +414,6 @@ def test_binary_judge_returns_one_line_reason() -> None:
     judgment = judge_criterion(fake_model(), "Responds in Italian.", {"answer": "Ciao"})
     assert judgment.verdict == "pass"
     assert "\n" not in judgment.reason
-
-
-def test_pairwise_counts_order_inconsistency_as_tie() -> None:
-    # The fake judge always prefers position A, so the two orders disagree.
-    assert pairwise(fake_model(), "clarity", {}, "one", "two") == "tie"
 
 
 def test_judge_criterion_places_shared_context_ahead_of_cache_point() -> None:

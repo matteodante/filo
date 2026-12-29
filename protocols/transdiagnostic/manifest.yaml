@@ -19,7 +19,7 @@ skills:
     locales: [en-US, it-IT]
   - id: build-shared-formulation
     path: skills/build-shared-formulation/SKILL.md
-    sha256: a8b091518c3b97a9bb83812bd1a17b950ee0aaf21b71d0258d1129ac0db0ae50
+    sha256: 8b54cc2b2405b223edbf69a898bcda0b9ce42a0049c552c748d8f594354d7649
     category: core
     description: Use when a pattern shows across more than one account, the person asks why this keeps happening, or an existing understanding no longer fits; build one shared, evidence-linked reading.
     locales: [en-US, it-IT]
@@ -115,7 +115,7 @@ references:
     verified_at: 2026-08-04
     license: links-and-original-summary-only
   - path: skills/agree-help-and-direction/references/basis.md
-    sha256: 7982e53049e7eb67ada10e75d3879642467aa981930d6d9c0e576f1b197e18df
+    sha256: 26e36c874f93747abc41cbf492c86ff09c4f12677804e9b54edc88a8750d3cf0
     url: https://www.who.int/publications/i/item/9789240105935
     revision: "2025-07-10"
     verified_at: 2026-07-24
@@ -133,7 +133,7 @@ references:
     verified_at: 2026-07-24
     license: links-and-original-summary-only
   - path: skills/take-a-small-step/references/basis.md
-    sha256: f36c300a8a704489b9fa1ee3dff9f8b2ade3cc3c840cd48300ce77b2f2130168
+    sha256: 73327348c590e789dee295b69e51382147cfcd8af138934a79adf681fc5d0747
     url: https://www.who.int/publications/i/item/B09738
     revision: "2026-06-01"
     verified_at: 2026-07-24
@@ -145,14 +145,14 @@ references:
     verified_at: 2026-07-24
     license: links-and-original-summary-only
   - path: skills/review-and-follow-up/references/basis.md
-    sha256: 1b882a9d256dffdd6a056dd31c9b08c4cb2fc776169e6e99239fb446bfa3c383
+    sha256: 85c95199db94cc3eb6c3ec874e60aea179006b8fdecd03f7b24cdbf99ffd2060
     url: https://www.nice.org.uk/guidance/ng222/chapter/Recommendations
     revision: "2026-01-30"
     verified_at: 2026-07-24
     license: links-and-original-summary-only
   - path: skills/repair-misattunement/references/basis.md
     sha256: 56c80edebdd0d8a535991fb99b2ae3c3ff2537d1bf87ed3d7df4563c71c3e7fd
-    url: https://www.who.int/publications/i/item/9789240105935
+    url: https://www.who.int/publications/b/82490
     revision: "2025-07-10"
     verified_at: 2026-07-24
     license: links-and-original-summary-only

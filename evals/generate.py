@@ -16,7 +16,7 @@ from evals.datasets import (
     load_user_turns,
     write_user_turns,
 )
-from evals.models import Roles, anthropic_model
+from evals.models import Roles, eval_model
 from evals.simulator import generate_persona_turns
 
 INPUT_TOKENS = 2_500
@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     ledger = Ledger()
     ledger.begin_run("generate", cost)
-    model = anthropic_model(roles.simulator, "simulator", ledger)
+    model = eval_model(roles.simulator, "simulator", ledger)
     generated = {item.persona_id: item for item in existing.personas}
     for persona in personas:
         generated[persona.id] = generate_persona_turns(model, persona, roles.simulator)

@@ -36,8 +36,8 @@ from filo.memory import (
     _bm25_scores,
     _named_tokens,
     _token_list,
-    _tokens,
     time_expression_problem,
+    tokenize,
 )
 from filo.protocol import ProtocolPack
 
@@ -1002,15 +1002,7 @@ def test_a_hypothesis_linked_before_a_correction_stops_showing_the_old_quote(tmp
     assert "coffee" not in _visible(store, "drinks and sleep tea")
 
 
-def test_rounds_use_their_own_lower_semantic_floor() -> None:
-    from filo.memory import MIN_ROUND_RELEVANCE, MIN_SEMANTIC_RELEVANCE, _is_relevant
-
-    assert MIN_ROUND_RELEVANCE < MIN_SEMANTIC_RELEVANCE
-    assert not _is_relevant(0, 0.37)
-    assert _is_relevant(0, 0.37, MIN_ROUND_RELEVANCE)
-
-
-def test_float16_and_legacy_float32_vectors_coexist_accurately(tmp_path) -> None:
+def test_float16_vectors_roundtrip_and_unexpected_length_reembeds(tmp_path) -> None:
     import numpy as np
 
     class UnitEmbedder:
@@ -1032,20 +1024,25 @@ def test_float16_and_legacy_float32_vectors_coexist_accurately(tmp_path) -> None
     store.retrieve_case_context("sleep routine")
     assert embedder.documents == 2
 
-    # Rewrite r1 as legacy packed float32 (<f4) under valid filo-2 AAD; keep r2 as float16 (<f2).
-    f32_bytes = np.asarray([0.6, 0.8, 0.0, 0.0], dtype="<f4").tobytes()
+    # Rewrite r1 with an unexpected byte length (float32 instead of float16); keep r2 as <f2.
+    bad_len_bytes = np.asarray([0.6, 0.8, 0.0, 0.0], dtype="<f4").tobytes()
     with store._connect() as database:
         database.execute(
             "UPDATE semantic_index SET payload = ? WHERE entity_type = 'round' AND entity_id = ?",
-            (store._encrypt(f32_bytes, aad=_aad("semantic_index", "round", str(r1))), str(r1)),
+            (store._encrypt(bad_len_bytes, aad=_aad("semantic_index", "round", str(r1))), str(r1)),
         )
 
     reopened = _store(tmp_path, embedder)
     context = reopened.retrieve_case_context("sleep routine")
-    assert embedder.documents == 2  # both decoded cleanly without re-embedding
+    assert embedder.documents == 3  # r2 loaded from <f2; only r1 transparently re-embedded
     by_id = {item.message_id: item.semantic_relevance for item in context.relevant_excerpts}
     assert by_id[r1] is not None and by_id[r2] is not None
     assert abs(by_id[r1] - by_id[r2]) < 1e-3
+
+    # After re-embedding as <f2, a fresh store loads both without calling the embedder again.
+    reopened_again = _store(tmp_path, embedder)
+    reopened_again.retrieve_case_context("sleep routine")
+    assert embedder.documents == 3
 
 
 def test_query_vector_lru_cache_evicts_after_32_entries(tmp_path) -> None:
@@ -1065,10 +1062,10 @@ def test_query_vector_lru_cache_evicts_after_32_entries(tmp_path) -> None:
 
 
 def test_bm25_keeps_short_content_words_stops_claim_flooding_and_abstains(tmp_path) -> None:
-    assert {"dad", "mom", "job", "age", "ore", "zio"} <= _tokens(
+    assert {"dad", "mom", "job", "age", "ore", "zio"} <= tokenize(
         "My dad and mom talked about his job, age, ore, and zio with that sono della"
     )
-    assert not ({"with", "that", "sono", "della"} & _tokens("with that sono della"))
+    assert not ({"with", "that", "sono", "della"} & tokenize("with that sono della"))
 
     store = MemoryStore(tmp_path)
     session = store.start_session()
@@ -1339,10 +1336,9 @@ def test_forget_content_v2_topic_terms_preview_and_semantic_anchor_suppression(t
     assert "watercolors" in _visible(store, "painting watercolors Sunday")
 
     # delete_all wipes encrypted forgotten_topics tombstones completely.
-    assert store._load_forgotten_topics().terms
+    assert store._load_forgotten_topics().entries
     store.delete_all()
-    assert store._load_forgotten_topics().terms == []
-    assert store._load_forgotten_topics().anchors == {}
+    assert store._load_forgotten_topics().entries == []
 
 
 def test_bm25_passes_recurring_topics_small_corpora_rare_tokens_and_named_tokens(
@@ -1597,21 +1593,19 @@ def test_forget_content_clears_summary_only_session_reflections_and_counts_them(
     assert result["matching_sessions"] == 2
 
 
-def test_forgotten_topics_anchor_precision_cutoff_revisit_and_legacy_tombstone(tmp_path) -> None:
+def test_forgotten_topics_anchor_precision_and_cutoff_revisit(tmp_path) -> None:
     class MultiTopicEmbedder:
         def _vec(self, text: str) -> list[float]:
             folded = text.casefold()
             has_preg = any(w in folded for w in ("pregnant", "gravidanza", "incinta"))
             has_pottery = any(w in folded for w in ("pottery", "clay", "glaze"))
-            has_legacy = "legacyanchor" in folded or "legacysecret" in folded
             v = [
                 1.0 if has_preg else 0.0,
                 1.0 if has_pottery else 0.0,
-                1.0 if has_legacy else 0.0,
                 0.0,
             ]
-            if v == [0.0, 0.0, 0.0, 0.0]:
-                v[3] = 1.0
+            if v == [0.0, 0.0, 0.0]:
+                v[2] = 1.0
             return v
 
         def embed_documents_sync(self, docs: list[str]) -> SimpleNamespace:
@@ -1690,16 +1684,6 @@ def test_forgotten_topics_anchor_precision_cutoff_revisit_and_legacy_tombstone(t
     assert "pregnant" in revisit_ctx.latest_session.summary.casefold()
     # Earlier forgotten session s1 still stays hidden.
     assert all(item.id != s1.id for item in revisit_ctx.relevant_sessions)
-
-    # Backward-compatible deserialization of legacy forgotten_topics JSON (no entries/cutoffs).
-    legacy_store = _store(tmp_path / "legacy", MultiTopicEmbedder())
-    ls = legacy_store.start_session(t0)
-    legacy_store.save_turn(ls, "This mentions legacysecret details", "Noted.", [], t0)
-    legacy_store._write_state(
-        "forgotten_topics",
-        json.dumps({"terms": ["legacysecret"], "anchors": {}}).encode(),
-    )
-    assert "legacysecret" not in _visible(legacy_store, "legacysecret details")
 
 
 def test_empty_query_and_all_entity_types_enforce_forgotten_terms_and_anchors(tmp_path) -> None:

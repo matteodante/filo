@@ -31,7 +31,7 @@ from pydantic_ai import Embedder
 
 from filo.chat import MAX_CONTEXT_CHARS, _bounded_context_json
 from filo.cli import DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_REPO, _default_embedder
-from filo.memory import MemoryKind, MemoryStore, UserReport
+from filo.memory import CaseContextResult, MemoryKind, MemoryStore, UserReport
 
 START = datetime(2023, 10, 1, 19, tzinfo=UTC)
 PEOPLE = [
@@ -157,7 +157,7 @@ def index_all(store: MemoryStore, now: datetime) -> tuple[float, int]:
         calls += 1
 
 
-def envelope(store: MemoryStore, query: str, now: datetime) -> tuple[float, str, object]:
+def envelope(store: MemoryStore, query: str, now: datetime) -> tuple[float, str, CaseContextResult]:
     started = time.perf_counter()
     context = store.retrieve_case_context(query, now=now)
     payload = _bounded_context_json(context)
@@ -242,7 +242,7 @@ def main() -> None:
             for query in QUERIES * 2:
                 seconds, payload, context = envelope(store, query, now)
                 warm.append(seconds)
-            raw = len(context.model_dump_json())  # type: ignore[attr-defined]
+            raw = len(context.model_dump_json())
             bounded = json.loads(payload)
             claims = len(store.list_claims())
             print(

@@ -358,7 +358,10 @@ def store_metrics(persona: Persona, store: MemoryStore, judge: Model) -> dict[st
         [
             [c["content"] for c in claims if c["lifecycle"] == ClaimLifecycle.ACTIVE.value],
             [
-                {key: session[key] for key in ("summary", "themes", "open_questions")}
+                {
+                    key: session.get(key)
+                    for key in ("summary", "themes", "open_questions", "meaningful_changes")
+                }
                 for session in exported["sessions"]
             ],
         ],

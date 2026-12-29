@@ -3,7 +3,7 @@
 Everything is synthetic. The encrypted stores (SQLite files and their test keys) stay outside:
 they are binary, unreadable in a diff, and not needed to reproduce any reported number.
 
-Usage: uv run python -m evals.archive [--into docs/evidence/runs-2026-10]
+Usage: uv run python -m evals.archive [--into docs/evidence/runs]
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def archive(runs: Path, ledger: Path, into: Path) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--into", type=Path, default=Path("docs/evidence/runs-2026-10"))
+    parser.add_argument("--into", type=Path, default=Path("docs/evidence/runs"))
     args = parser.parse_args()
     runs = Path(os.getenv("FILO_EVAL_RUNS", str(DEFAULT_RUNS)))
     ledger = Path(os.getenv("FILO_EVAL_LEDGER", str(DEFAULT_LEDGER)))

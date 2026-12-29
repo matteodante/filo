@@ -21,22 +21,38 @@ PACK = ProtocolPack.load(Path("protocols/transdiagnostic"))
 class FakeSession:
     context_window_tokens = 128_000
     failed_text: str | None = None
+    locale = "en-US"
+    memory_mode = MemoryMode.STANDARD
 
-    def respond(self, text: str, *, on_event: Any) -> ChatTurn:
-        on_event(
-            TurnStreamEvent(
-                TurnStreamKind.TOOL_INPUT,
-                'TOOL INPUT · retrieve_case_context\n{"query": "sleep"}',
+    def __init__(self, memory: MemoryStore) -> None:
+        self.memory = memory
+
+    @property
+    def pending_consolidation_ids(self) -> tuple[str, ...]:
+        return ()
+
+    async def respond_async(
+        self,
+        text: str,
+        *,
+        on_stream: Any = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> ChatTurn:
+        if on_stream is not None:
+            on_stream(
+                TurnStreamEvent(
+                    TurnStreamKind.TOOL_INPUT,
+                    'TOOL INPUT · retrieve_case_context\n{"query": "sleep"}',
+                )
             )
-        )
-        on_event(
-            TurnStreamEvent(
-                TurnStreamKind.TOOL_OUTPUT,
-                'TOOL OUTPUT · retrieve_case_context · success\n{"claims": 1}',
+            on_stream(
+                TurnStreamEvent(
+                    TurnStreamKind.TOOL_OUTPUT,
+                    'TOOL OUTPUT · retrieve_case_context · success\n{"claims": 1}',
+                )
             )
-        )
-        on_event(TurnStreamEvent(TurnStreamKind.REPLY, "**Streaming"))
-        on_event(TurnStreamEvent(TurnStreamKind.REPLY, "**Streaming reply.**"))
+            on_stream(TurnStreamEvent(TurnStreamKind.REPLY, "**Streaming"))
+            on_stream(TurnStreamEvent(TurnStreamKind.REPLY, "**Streaming reply.**"))
         return ChatTurn(
             "**Streaming reply.**",
             notice="Context notice.",
@@ -46,8 +62,19 @@ class FakeSession:
             cost_usd=0.0042,
         )
 
+    async def end_async(self, *, cancellation_token: CancellationToken | None = None) -> object:
+        return None
 
-async def _wait_until_ready(app: FiloApp, pilot: Any, *, steps: int = 200) -> None:
+    async def consolidate_session_by_id_async(
+        self,
+        session_id: str,
+        *,
+        cancellation_token: CancellationToken | None = None,
+    ) -> bool:
+        return False
+
+
+async def _wait_until_ready(app: FiloApp, pilot: Any, *, steps: int = 500) -> None:
     for _ in range(steps):
         await pilot.pause(0.01)
         if not app.query_one("#input", ChatInput).disabled:
@@ -59,7 +86,7 @@ def test_tui_loads_history_streams_markdown_collapsible_tools_and_usage(tmp_path
     store = MemoryStore(tmp_path)
     session = store.start_session()
     store.save_turn(session, "Earlier user message.", "**Earlier reply.**", [])
-    app = FiloApp(FakeSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(FakeSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test() as pilot:
@@ -111,7 +138,7 @@ def test_tui_opens_at_latest_history(tmp_path: Path) -> None:
             f"Earlier assistant reply {index} with enough text to fill the viewport.",
             [],
         )
-    app = FiloApp(FakeSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(FakeSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -124,10 +151,7 @@ def test_tui_opens_at_latest_history(tmp_path: Path) -> None:
 
 
 def test_tui_stream_handles_empty_and_non_prefix_rejected_attempt_resets(tmp_path: Path) -> None:
-    class RetryStreamSession:
-        context_window_tokens = 128_000
-        failed_text: str | None = None
-
+    class RetryStreamSession(FakeSession):
         async def respond_async(
             self,
             text: str,
@@ -150,7 +174,7 @@ def test_tui_stream_handles_empty_and_non_prefix_rejected_attempt_resets(tmp_pat
             return ChatTurn("Final validated answer.")
 
     store = MemoryStore(tmp_path)
-    app = FiloApp(RetryStreamSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(RetryStreamSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test() as pilot:
@@ -170,10 +194,7 @@ def test_tui_preserves_user_scroll_up_during_streaming(tmp_path: Path) -> None:
     gate = asyncio.Event()
     started = asyncio.Event()
 
-    class SlowStreamSession:
-        context_window_tokens = 128_000
-        failed_text: str | None = None
-
+    class SlowStreamSession(FakeSession):
         async def respond_async(
             self,
             text: str,
@@ -201,7 +222,7 @@ def test_tui_preserves_user_scroll_up_during_streaming(tmp_path: Path) -> None:
             f"History assistant {index} filling the scrollback buffer.",
             [],
         )
-    app = FiloApp(SlowStreamSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(SlowStreamSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -231,10 +252,7 @@ def test_tui_preserves_user_scroll_up_during_streaming(tmp_path: Path) -> None:
 def test_tui_multiline_input_newline_submit_history_and_tab_completion(tmp_path: Path) -> None:
     received: list[str] = []
 
-    class EchoSession:
-        context_window_tokens = 128_000
-        failed_text: str | None = None
-
+    class EchoSession(FakeSession):
         async def respond_async(
             self,
             text: str,
@@ -246,7 +264,7 @@ def test_tui_multiline_input_newline_submit_history_and_tab_completion(tmp_path:
             return ChatTurn(f"Echo: {text}")
 
     store = MemoryStore(tmp_path)
-    app = FiloApp(EchoSession(), store, lambda *_: True, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(EchoSession(store), store, lambda *_: True, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -369,22 +387,26 @@ def test_tui_drains_deferred_background_consolidation_without_blocking(tmp_path:
     consolidated: list[str] = []
     done_event = asyncio.Event()
 
-    class DeferredSession:
-        context_window_tokens = 128_000
-        failed_text: str | None = None
-
-        def __init__(self) -> None:
+    class DeferredSession(FakeSession):
+        def __init__(self, memory: MemoryStore) -> None:
+            super().__init__(memory)
             self._pending = ["sess-old-1"]
 
         @property
         def pending_consolidation_ids(self) -> tuple[str, ...]:
             return tuple(self._pending)
 
-        def consolidate_session_by_id(self, session_id: str) -> None:
+        async def consolidate_session_by_id_async(
+            self,
+            session_id: str,
+            *,
+            cancellation_token: CancellationToken | None = None,
+        ) -> bool:
             if session_id in self._pending:
                 self._pending.remove(session_id)
             consolidated.append(session_id)
             done_event.set()
+            return True
 
         async def respond_async(
             self,
@@ -396,7 +418,7 @@ def test_tui_drains_deferred_background_consolidation_without_blocking(tmp_path:
             return ChatTurn("Replied cleanly.")
 
     store = MemoryStore(tmp_path)
-    app = FiloApp(DeferredSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(DeferredSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test() as pilot:
@@ -412,7 +434,7 @@ def test_tui_drains_deferred_background_consolidation_without_blocking(tmp_path:
 def test_tui_ctrl_y_copies_latest_assistant_reply(tmp_path: Path) -> None:
     copied: list[str] = []
     store = MemoryStore(tmp_path)
-    app = FiloApp(FakeSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(FakeSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
     app.copy_to_clipboard = copied.append  # type: ignore[method-assign]
 
     async def scenario() -> None:
@@ -439,7 +461,7 @@ def test_tui_command_palette_exposes_and_runs_all_slash_commands(tmp_path: Path)
         return True
 
     store = MemoryStore(tmp_path)
-    app = FiloApp(FakeSession(), store, handler, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(FakeSession(store), store, handler, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test() as pilot:
@@ -472,7 +494,7 @@ def test_tui_command_palette_exposes_and_runs_all_slash_commands(tmp_path: Path)
 
 def test_tui_renders_cleanly_on_narrow_60x24_terminal_without_clipping(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path)
-    app = FiloApp(FakeSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(FakeSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test(size=(60, 24)) as pilot:
@@ -532,7 +554,7 @@ def test_tui_pageup_and_pagedown_scroll_conversation_while_input_is_focused(
             f"Scroll history assistant reply {index} filling the viewport height.",
             [],
         )
-    app = FiloApp(FakeSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(FakeSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test(size=(80, 24)) as pilot:
@@ -558,10 +580,7 @@ def test_tui_pageup_and_pagedown_scroll_conversation_while_input_is_focused(
 
 
 def test_tui_pre_tool_streamed_text_is_removed_before_tool_collapsibles(tmp_path: Path) -> None:
-    class PreToolStreamSession:
-        context_window_tokens = 128_000
-        failed_text: str | None = None
-
+    class PreToolStreamSession(FakeSession):
         async def respond_async(
             self,
             text: str,
@@ -590,7 +609,7 @@ def test_tui_pre_tool_streamed_text_is_removed_before_tool_collapsibles(tmp_path
             return ChatTurn("Final answer after tool.")
 
     store = MemoryStore(tmp_path)
-    app = FiloApp(PreToolStreamSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(PreToolStreamSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test() as pilot:
@@ -625,19 +644,14 @@ def test_tui_runs_async_consolidation_on_event_loop_and_cancels_cleanly_on_unmou
     started = asyncio.Event()
     cancelled_in_worker = asyncio.Event()
 
-    class AsyncDeferredSession:
-        context_window_tokens = 128_000
-        failed_text: str | None = None
-
-        def __init__(self) -> None:
+    class AsyncDeferredSession(FakeSession):
+        def __init__(self, memory: MemoryStore) -> None:
+            super().__init__(memory)
             self._pending = ["sess-async-1"]
 
         @property
         def pending_consolidation_ids(self) -> tuple[str, ...]:
             return tuple(self._pending)
-
-        def consolidate_session_by_id(self, _session_id: str) -> None:
-            raise AssertionError("sync consolidate_session_by_id must not be called")
 
         async def consolidate_session_by_id_async(
             self,
@@ -672,7 +686,7 @@ def test_tui_runs_async_consolidation_on_event_loop_and_cancels_cleanly_on_unmou
             return ChatTurn("Replied cleanly.")
 
     store = MemoryStore(tmp_path)
-    app = FiloApp(AsyncDeferredSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(AsyncDeferredSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         loop = asyncio.get_running_loop()
@@ -700,14 +714,8 @@ def test_tui_end_runs_on_event_loop_and_escape_cancels_it(tmp_path: Path) -> Non
     block_end = True
     closed_count = 0
 
-    class AsyncEndSession:
-        context_window_tokens = 128_000
-        failed_text: str | None = None
-        locale = "en-US"
+    class AsyncEndSession(FakeSession):
         memory_mode = MemoryMode.EPHEMERAL
-
-        def __init__(self, memory: MemoryStore) -> None:
-            self.memory = memory
 
         async def end_async(self, *, cancellation_token: CancellationToken | None = None) -> object:
             nonlocal closed_count
@@ -778,7 +786,7 @@ def test_tui_escape_does_not_show_cancelling_during_non_cancellable_slash_comman
         return True
 
     store = MemoryStore(tmp_path)
-    app = FiloApp(FakeSession(), store, slow_local_command, lambda _error: "failed")  # type: ignore[arg-type]
+    app = FiloApp(FakeSession(store), store, slow_local_command, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
         async with app.run_test() as pilot:

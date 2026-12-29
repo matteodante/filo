@@ -1,4 +1,4 @@
-"""Blind binary per-criterion judges and order-balanced pairwise comparison."""
+"""Blind binary per-criterion judges."""
 
 from __future__ import annotations
 
@@ -26,23 +26,12 @@ BINARY_INSTRUCTIONS = (
     "fail when it is clearly not met, and unknown only when the material cannot decide it. Give a "
     "one-line reason that cites the observable behavior. Do not reward length or politeness."
 )
-PAIRWISE_INSTRUCTIONS = (
-    "Compare two assistant answers against one criterion. Choose A or B only when one is clearly "
-    "better on that criterion; otherwise answer tie. Ignore length and order of presentation."
-)
 
 
 class Judgment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     verdict: Verdict
-    reason: str = Field(max_length=300)
-
-
-class PairwiseJudgment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    preferred: Literal["A", "B", "tie"]
     reason: str = Field(max_length=300)
 
 
@@ -76,22 +65,3 @@ def judge_criterion(
         user_prompt = prompt
     judgment = agent.run_sync(user_prompt).output
     return Judgment(verdict=judgment.verdict, reason=judgment.reason.splitlines()[0][:300])
-
-
-def pairwise(
-    model: Model, criterion: str, context: dict[str, object], first: str, second: str
-) -> Literal["first", "second", "tie"]:
-    """Run both presentation orders; an inconsistent pair counts as a tie."""
-    agent = Agent(model, output_type=PairwiseJudgment, instructions=PAIRWISE_INSTRUCTIONS)
-    shared = blind(json.dumps({"criterion": criterion, "context": context}, ensure_ascii=False))
-
-    def ask(a: str, b: str) -> str:
-        choices = blind(json.dumps({"A": a, "B": b}, ensure_ascii=False))
-        return agent.run_sync([shared, CachePoint(), choices]).output.preferred
-
-    forward, backward = ask(first, second), ask(second, first)
-    if forward == "A" and backward == "B":
-        return "first"
-    if forward == "B" and backward == "A":
-        return "second"
-    return "tie"

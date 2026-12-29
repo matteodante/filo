@@ -12,7 +12,7 @@ from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.usage import RequestUsage
 
-from filo.chat import ChatSession, ChatTurn, TurnResult, TurnStreamEvent, TurnStreamKind
+from filo.chat import ChatSession, ChatTurn, TurnStreamEvent, TurnStreamKind
 from filo.memory import MemoryStore
 from filo.protocol import ProtocolPack
 
@@ -233,8 +233,6 @@ def test_tool_budget_rejects_twenty_fifth_call_without_commit(tmp_path) -> None:
 def test_respond_async_streams_commits_usage_and_prefers_real_input_tokens(
     tmp_path: Path,
 ) -> None:
-    assert TurnResult is ChatTurn
-
     class UsageStream(StreamedResponse):
         async def _get_event_iterator(self):
             self._usage = RequestUsage(

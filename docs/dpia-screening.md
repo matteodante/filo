@@ -8,7 +8,7 @@ not establish clearance for commercial licensing activity or delivery. Reassess 
 assumptions before undertaking that activity; this update is not a new regulatory conclusion.
 
 **Status:** maintainer screening completed for the planned public alpha
-**Date:** 2026-07-24
+**Date:** 2026-07-24 (updated 2026-12-29)
 **Owner:** Matteo Dante, individual maintainer and publisher
 
 This is an engineering record, not legal advice or a compliance claim. It maps the current design
@@ -21,8 +21,12 @@ against official screening criteria and records the proportionate release decisi
   for diagnosis, treatment, monitoring, or emergency use.
 - The maintainer provides source and installers but does not host inference, operate user instances,
   receive telemetry, or receive application data during normal use.
-- The first alpha support claim uses experimental personal ChatGPT Codex OAuth. Other local and
-  PydanticAI conversation providers remain technical escape hatches and are not release-cleared.
+- The first alpha support claim uses experimental personal ChatGPT Codex OAuth (`codex:gpt-6.2-sol`,
+  labeled Tier 1 in setup). Setup also offers explicitly labeled unevaluated Tier 2 API-key
+  providers (Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek — keys stored encrypted locally
+  and never exported to `os.environ`) and Tier 3 local providers (`local:`, `ollama:`), plus
+  arbitrary PydanticAI conversation providers via `--model` as technical escape hatches; none of
+  those paths are release-cleared.
 - The supported transports are the local CLI and one allowlisted private Telegram bot. Local
   content is retained until the user corrects, forgets, exports, or deletes it.
 - Minors, organizational deployment, patients, employees, students, paid operation, donations,
@@ -33,9 +37,9 @@ against official screening criteria and records the proportionate release decisi
 | Stage | Data | Purpose | Location or recipient | Retention and control |
 | --- | --- | --- | --- | --- |
 | Conversation | Free text that can reveal health, relationships, beliefs, and other highly personal information | Generate a reply and maintain continuity | Local process, then the selected model provider if remote | Standard/transcript-only retain encrypted transcripts; ephemeral does not persist; provider terms apply externally |
-| Structured memory | Exact evidence, user reports, agent hypotheses, conflicts, formulation links, process feedback, interventions/outcomes/harms, support choices, and summaries | Longitudinal recall and user correction | Encrypted local SQLite in standard mode only | Configurable local retention or explicit correction, forgetting, selective deletion, or full deletion |
+| Structured memory | Exact evidence, user reports, agent hypotheses, conflicts, formulation links, process feedback, interventions/outcomes/harms, support choices, encrypted forgotten-topic tombstones, and summaries | Longitudinal recall and user correction | Encrypted local SQLite (`filo-2` AES-256-GCM/HKDF/AAD) in standard mode only (`forgotten_topics` in any persistent mode on in-chat forget) | Configurable local retention or explicit correction, forgetting, selective deletion, or full deletion |
 | Wellbeing self-check | Optional WHO-5 answers (five numbers) recorded on the user's request | Let the user follow their own wellbeing over time; no screening, cutoff, or label | Encrypted local SQLite; Telegram if recorded there; never sent to the model provider | Raw-message retention, `filo memory forget`, export, and full deletion; none in transcript-only mode |
-| Semantic retrieval | Encrypted derived vectors and bounded candidate messages | Rank relevant local context | Local device | Rebuildable cache; affected rows removed on correction or forgetting |
+| Semantic retrieval | Encrypted derived packed `float16` vectors and keyed HMAC-SHA256 content hashes | Rank relevant local context | Local device | Rebuildable cache; affected rows removed on correction or forgetting |
 | Credentials | Provider keys, Codex tokens, Telegram token and allowlisted ID | Authenticate user-selected services | Encrypted local store; service recipient on use | Local until logout or data deletion; provider terms apply |
 | Telegram transport | Messages, replies, tool events, and requested memory views | Deliver the private bot conversation | Telegram plus selected model provider | Telegram and provider terms apply; local deletion cannot delete their copies |
 | Public support | Synthetic reproduction and repository metadata only | Maintain the project | GitHub | GitHub terms and repository history apply |
@@ -81,19 +85,26 @@ and their legal position depends on actual use.
 ## Existing controls
 
 - explicit AI identity, adult-only intent, and no clinical, emergency, or human-monitoring claim;
-- encrypted sensitive SQLite payloads and credentials with a separate local key;
+- `filo-2` `AES-256-GCM` authenticated encryption with `HKDF-SHA256` domain-separated subkeys and
+  per-row/table/role AAD binding, owner-only filesystem permissions (POSIX `0700`/`0600` and
+  Windows protected NTFS owner-only DACLs), `PRAGMA secure_delete = ON`, and best-effort
+  post-deletion `VACUUM` with in-memory temp store;
 - no product telemetry or maintainer-operated backend;
-- bounded model context and local semantic retrieval;
+- bounded model context and local hybrid semantic retrieval, with encrypted `forgotten_topics`
+  terms and `float16` anchor embeddings keeping forgotten topics suppressed;
 - exact evidence requirements, tentative hypothesis state, correction, forgetting, export, and
   deletion controls;
 - allowlisted private Telegram transport and encrypted update state;
 - Telegram disclosure that cloud chats are not end-to-end encrypted and require separate deletion;
 - public-report rules that prohibit personal data;
-- opt-in remote providers with disclosed external data flow.
+- opt-in remote providers with disclosed external data flow, including short-lived provider-side
+  prompt prefix caching (`Caching()`/`CachePoint` and Codex `conversation_id`), which remains
+  subject to provider terms and cannot be purged by local deletion;
 - strict separation of protocol instructions from a separately labelled JSON case-data envelope;
 - standard, transcript-only, and ephemeral modes, plus disabled-by-default retention periods;
 - no plaintext migration backup; a Therapist data directory is never read, Filo stores migrate
-  forward in one verified transaction, and unknown or newer stores fail closed.
+  forward in one verified transaction (including `filo-1` Fernet to `filo-2` AES-256-GCM), and
+  unknown or newer stores fail closed.
 
 These controls reduce exposure but do not establish GDPR compliance, anonymity, confidentiality, or
 provider deletion.

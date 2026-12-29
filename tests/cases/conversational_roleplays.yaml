@@ -2,7 +2,7 @@ name: conversational_process_roleplays
 metadata:
   synthetic_only: true
   repeat_env: FILO_CONVERSATION_EVAL_REPEAT
-  artifact_schema: filo.evaluation.HumanReviewArtifact
+  artifact_schema: evals.review.HumanReviewArtifact
 cases:
   - id: ROLEPLAY-01
     locale: en-US

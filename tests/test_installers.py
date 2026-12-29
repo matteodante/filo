@@ -47,3 +47,14 @@ def test_uv_version_and_digests_are_synchronized_across_installers_ci_and_notice
 def test_installers_replace_an_existing_tool_during_update() -> None:
     assert "tool install --force --python 3.12" in (ROOT / "install.sh").read_text()
     assert "tool install --force --python 3.12" in (ROOT / "install.ps1").read_text()
+
+
+def test_torch_constraints_filter_unpins_only_darwin() -> None:
+    sh = (ROOT / "install.sh").read_text()
+    ps1 = (ROOT / "install.ps1").read_text()
+    ci = (ROOT / ".github/workflows/ci.yml").read_text()
+
+    for content in (sh, ps1, ci):
+        assert "^torch==.*sys_platform == 'darwin'" in content
+        assert "sys_platform != 'linux'" not in content
+    assert "--torch-backend cpu" in ps1

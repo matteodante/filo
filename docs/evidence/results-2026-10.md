@@ -1,8 +1,9 @@
 # Wave 1 results, October 2026
 
 All data is synthetic. The design, hypotheses, arms and split are preregistered in
-`preregistration-2026-10.md`; every deviation is in its amendment log. Each run below is versioned
-in `runs-2026-10/` with transcripts, judgments and their reasons, metrics, and the cost ledger.
+`preregistration-2026-10.md`; every deviation is in its amendment log. The raw JSONL archives for
+each run below (`docs/evidence/runs-2026-10/`, containing transcripts, judgments with reasons,
+metrics, checkpoints, and the cost ledger) are preserved immutably in Git tag `v0.4.0`.
 Total spend: US$71.53 of the US$80 cap.
 
 System under test: `claude-haiku-5-5` through the production `ChatSession`. Judge:

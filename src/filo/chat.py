@@ -64,6 +64,7 @@ from filo.memory import (
     FORMULATION_LIST_FIELDS,
     MAX_FORGET_QUOTES,
     MIN_FORGET_QUOTE_WORDS,
+    STOPWORDS,
     CaseContextResult,
     ClaimCorrection,
     ClaimFit,
@@ -83,9 +84,9 @@ from filo.memory import (
     is_grounded_paraphrase,
     quote_keeps_clause_polarity,
     time_expression_problem,
+    tokenize,
     valid_intervention_transition,
 )
-from filo.memory import _tokens as _memory_tokens
 from filo.protocol import ProtocolPack
 from filo.recap import MAX_RECAP_WEEKS, build_recap
 
@@ -135,215 +136,6 @@ _MEMORY_REFERENCE_RE = re.compile(
     r"stop\s+bringing\s+up|non\s+tirare\s+pi[ùu]\s+fuori|drop\s+it|never\s+mind|lascia\s+perdere"
     r")\b",
     re.IGNORECASE,
-)
-_QUERY_STOPWORDS = frozenset(
-    {
-        "about",
-        "after",
-        "again",
-        "all",
-        "also",
-        "anche",
-        "ancora",
-        "and",
-        "any",
-        "anymore",
-        "are",
-        "aveva",
-        "avevo",
-        "been",
-        "before",
-        "being",
-        "both",
-        "but",
-        "can",
-        "che",
-        "chi",
-        "come",
-        "con",
-        "could",
-        "cui",
-        "dagli",
-        "dai",
-        "dal",
-        "dall",
-        "dalla",
-        "dalle",
-        "dallo",
-        "degli",
-        "dei",
-        "del",
-        "dell",
-        "della",
-        "delle",
-        "dello",
-        "did",
-        "does",
-        "don",
-        "dove",
-        "each",
-        "era",
-        "erano",
-        "ero",
-        "essere",
-        "for",
-        "fra",
-        "from",
-        "gia",
-        "già",
-        "gli",
-        "had",
-        "hai",
-        "hanno",
-        "has",
-        "have",
-        "her",
-        "here",
-        "hers",
-        "him",
-        "his",
-        "how",
-        "into",
-        "its",
-        "just",
-        "lei",
-        "loro",
-        "lui",
-        "may",
-        "mia",
-        "mie",
-        "miei",
-        "might",
-        "mine",
-        "mio",
-        "molto",
-        "more",
-        "most",
-        "negli",
-        "nei",
-        "nel",
-        "nell",
-        "nella",
-        "nelle",
-        "nello",
-        "noi",
-        "non",
-        "nor",
-        "nostra",
-        "nostro",
-        "not",
-        "off",
-        "one",
-        "only",
-        "onto",
-        "oppure",
-        "our",
-        "ours",
-        "out",
-        "over",
-        "per",
-        "perche",
-        "perché",
-        "però",
-        "piu",
-        "più",
-        "please",
-        "poco",
-        "poi",
-        "qua",
-        "quale",
-        "quali",
-        "quando",
-        "quante",
-        "quanti",
-        "quanto",
-        "quell",
-        "quella",
-        "quelle",
-        "quelli",
-        "quello",
-        "quest",
-        "questa",
-        "queste",
-        "questi",
-        "questo",
-        "qui",
-        "really",
-        "same",
-        "sei",
-        "shall",
-        "she",
-        "should",
-        "siamo",
-        "siete",
-        "some",
-        "sono",
-        "stata",
-        "state",
-        "stati",
-        "stato",
-        "sua",
-        "such",
-        "sue",
-        "sugli",
-        "sui",
-        "sul",
-        "sull",
-        "sulla",
-        "sulle",
-        "sullo",
-        "suo",
-        "suoi",
-        "than",
-        "that",
-        "the",
-        "their",
-        "theirs",
-        "them",
-        "then",
-        "there",
-        "these",
-        "they",
-        "thing",
-        "things",
-        "this",
-        "those",
-        "through",
-        "too",
-        "tra",
-        "true",
-        "tua",
-        "tue",
-        "tuo",
-        "tuoi",
-        "tutte",
-        "tutti",
-        "tutto",
-        "una",
-        "under",
-        "uno",
-        "very",
-        "voi",
-        "vostra",
-        "vostro",
-        "was",
-        "were",
-        "what",
-        "when",
-        "where",
-        "which",
-        "who",
-        "whom",
-        "whose",
-        "why",
-        "will",
-        "with",
-        "would",
-        "yes",
-        "you",
-        "your",
-        "yours",
-    }
 )
 MAX_CONTEXT_WINDOW_TOKENS = 128_000
 MIN_CONTEXT_WINDOW_TOKENS = 16_000
@@ -556,9 +348,6 @@ class ChatTurn:
     cost_usd: float | None = None
 
 
-TurnResult = ChatTurn
-
-
 class TurnStreamKind(StrEnum):
     REPLY = "reply"
     TOOL_INPUT = "tool_input"
@@ -660,6 +449,26 @@ def crisis_resources(locale: str) -> str:
 
 def _joined_text_parts(parts: dict[int, str]) -> str:
     return "".join(parts[index] for index in sorted(parts))
+
+
+@dataclass(frozen=True)
+class _TurnDraft:
+    context: CaseContextResult
+    history: list[ModelRequest | ModelResponse]
+    instruction_parts: list[InstructionPart]
+    rendered_instructions: str
+    context_json: str
+    needs_rollover: bool
+
+
+@dataclass(frozen=True)
+class _ConsolidationPlan:
+    already_closed: bool
+    summarized: set[int]
+    chunks: list[str]
+    claims: list[MemoryItem]
+    static_case_json: str
+    agent: Agent[None, SessionReflection]
 
 
 @dataclass
@@ -865,15 +674,12 @@ class ChatSession:
                 cancellation_token=cancellation_token,
             )
 
-    def _prepare_turn(
+    def _draft_turn(
         self,
         session: SessionRecord,
         text: str,
         now: datetime | None,
-        on_event: Callable[[TurnStreamEvent], None] | None,
-        *,
-        rollover: Callable[[SessionRecord, datetime | None], None],
-    ) -> _PreparedTurn:
+    ) -> _TurnDraft:
         first_turn = not self.memory.session_messages(session.id, turn_limit=1)
         context = self.memory.retrieve_case_context(
             self._retrieval_query(session, text),
@@ -891,28 +697,43 @@ class ChatSession:
         estimated_tokens = _estimate_context_tokens(
             rendered_instructions, context_json, history, text
         )
-        notice: str | None = None
-        if estimated_tokens > self.input_token_budget and not history:
-            # Nothing to roll over: a small model window gets less case data instead.
-            context_json = self._fitted_context_json(
-                context, rendered_instructions, history, text, session.id
-            )
-        elif estimated_tokens > self.input_token_budget:
-            rollover(session, now)
-            session = self.memory.start_session(now)
-            context = self.memory.retrieve_case_context(
-                text,
-                allow_index_write=self.memory_mode is MemoryMode.STANDARD,
-                now=now,
-                follow_up_before=session.started_at,
-            )
-            history = []
-            instruction_parts = self._instruction_parts(context, session, history, now)
-            rendered_instructions = _render_instruction_parts(instruction_parts)
-            context_json = self._fitted_context_json(
-                context, rendered_instructions, history, text, session.id
-            )
-            notice = self._context_rollover_notice()
+        needs_rollover = False
+        if estimated_tokens > self.input_token_budget:
+            if not history:
+                # Nothing to roll over: a small model window gets less case data instead.
+                context_json = self._fitted_context_json(
+                    context, rendered_instructions, history, text, session.id
+                )
+            else:
+                needs_rollover = True
+        return _TurnDraft(
+            context=context,
+            history=history,
+            instruction_parts=instruction_parts,
+            rendered_instructions=rendered_instructions,
+            context_json=context_json,
+            needs_rollover=needs_rollover,
+        )
+
+    def _prepare_after_rollover(
+        self,
+        text: str,
+        now: datetime | None,
+        on_event: Callable[[TurnStreamEvent], None] | None,
+    ) -> _PreparedTurn:
+        session = self.memory.start_session(now)
+        context = self.memory.retrieve_case_context(
+            text,
+            allow_index_write=self.memory_mode is MemoryMode.STANDARD,
+            now=now,
+            follow_up_before=session.started_at,
+        )
+        history: list[ModelRequest | ModelResponse] = []
+        instruction_parts = self._instruction_parts(context, session, history, now)
+        rendered_instructions = _render_instruction_parts(instruction_parts)
+        context_json = self._fitted_context_json(
+            context, rendered_instructions, history, text, session.id
+        )
         return self._build_prepared_turn(
             session,
             text,
@@ -923,7 +744,33 @@ class ChatSession:
             rendered_instructions,
             context_json,
             on_event,
-            notice,
+            self._context_rollover_notice(),
+        )
+
+    def _prepare_turn(
+        self,
+        session: SessionRecord,
+        text: str,
+        now: datetime | None,
+        on_event: Callable[[TurnStreamEvent], None] | None,
+        *,
+        rollover: Callable[[SessionRecord, datetime | None], None],
+    ) -> _PreparedTurn:
+        draft = self._draft_turn(session, text, now)
+        if draft.needs_rollover:
+            rollover(session, now)
+            return self._prepare_after_rollover(text, now, on_event)
+        return self._build_prepared_turn(
+            session,
+            text,
+            now,
+            draft.context,
+            draft.history,
+            draft.instruction_parts,
+            draft.rendered_instructions,
+            draft.context_json,
+            on_event,
+            None,
         )
 
     async def _prepare_turn_async(
@@ -935,55 +782,21 @@ class ChatSession:
         *,
         cancellation_token: CancellationToken | None = None,
     ) -> _PreparedTurn:
-        first_turn = not self.memory.session_messages(session.id, turn_limit=1)
-        context = self.memory.retrieve_case_context(
-            self._retrieval_query(session, text),
-            allow_index_write=self.memory_mode is MemoryMode.STANDARD,
-            now=now,
-            follow_up_before=session.started_at if first_turn else None,
-        )
-        history = self.memory.load_session_history(session.id)
-        instruction_parts = self._instruction_parts(context, session, history, now)
-        rendered_instructions = _render_instruction_parts(instruction_parts)
-        limit = MAX_CONTEXT_CHARS
-        if self._context_limit is not None and self._context_limit[0] == session.id:
-            limit = self._context_limit[1]
-        context_json = _bounded_context_json(context, limit)
-        estimated_tokens = _estimate_context_tokens(
-            rendered_instructions, context_json, history, text
-        )
-        notice: str | None = None
-        if estimated_tokens > self.input_token_budget and not history:
-            context_json = self._fitted_context_json(
-                context, rendered_instructions, history, text, session.id
-            )
-        elif estimated_tokens > self.input_token_budget:
+        draft = self._draft_turn(session, text, now)
+        if draft.needs_rollover:
             await self._rollover_async(session, now, cancellation_token=cancellation_token)
-            session = self.memory.start_session(now)
-            context = self.memory.retrieve_case_context(
-                text,
-                allow_index_write=self.memory_mode is MemoryMode.STANDARD,
-                now=now,
-                follow_up_before=session.started_at,
-            )
-            history = []
-            instruction_parts = self._instruction_parts(context, session, history, now)
-            rendered_instructions = _render_instruction_parts(instruction_parts)
-            context_json = self._fitted_context_json(
-                context, rendered_instructions, history, text, session.id
-            )
-            notice = self._context_rollover_notice()
+            return self._prepare_after_rollover(text, now, on_event)
         return self._build_prepared_turn(
             session,
             text,
             now,
-            context,
-            history,
-            instruction_parts,
-            rendered_instructions,
-            context_json,
+            draft.context,
+            draft.history,
+            draft.instruction_parts,
+            draft.rendered_instructions,
+            draft.context_json,
             on_event,
-            notice,
+            None,
         )
 
     def _conversation_capabilities(
@@ -1012,10 +825,15 @@ class ChatSession:
     ) -> _PreparedTurn:
         available_claims = _context_claims(context)
         available_excerpt_ids = {item.message_id for item in context.relevant_excerpts}
+        interventions_by_id = (
+            {record.id: record for record in self.memory.list_interventions()}
+            if context.active_interventions
+            else {}
+        )
         active_interventions = {
             item.id: record
             for item in context.active_interventions
-            if (record := _find_intervention(self.memory, item.id)) is not None
+            if (record := interventions_by_id.get(item.id)) is not None
         }
         deps = TurnContext(
             memory=self.memory,
@@ -1838,15 +1656,6 @@ class ChatSession:
             *self._dynamic_instructions(context, session, history, now),
         ]
 
-    def _instructions(
-        self,
-        context: CaseContextResult,
-        session: SessionRecord,
-        history: list[ModelRequest | ModelResponse],
-        now: datetime | None = None,
-    ) -> str:
-        return _render_instruction_parts(self._instruction_parts(context, session, history, now))
-
     def end(self, now: datetime | None = None) -> SessionRecord | None:
         self.discard_failed()
         session = self.memory.active_session()
@@ -1885,10 +1694,9 @@ class ChatSession:
         )
         return True
 
-    def consolidate_session_by_id(
-        self, session_id: str, *, now: datetime | None = None
-    ) -> SessionRecord | None:
-        """Consolidate a session by ID, safe to call in a background worker after rollover."""
+    def _claim_consolidation_target(
+        self, session_id: str, now: datetime | None
+    ) -> tuple[SessionRecord | None, datetime | None, SessionEndReason | None]:
         with self._pending_consolidation_lock:
             if session_id in self._pending_consolidation_ids:
                 self._pending_consolidation_ids.remove(session_id)
@@ -1897,15 +1705,24 @@ class ChatSession:
             None,
         )
         if session is None:
-            return None
+            return None, None, None
         if session.summary or self.memory.reflection_withheld(session.id):
-            return session
+            return session, None, None
         end_reason = session.end_reason or SessionEndReason.INACTIVITY
         closed_at = (
             now
             or (datetime.fromisoformat(session.ended_at) if session.ended_at else None)
             or datetime.fromisoformat(session.last_activity_at)
         )
+        return session, closed_at, end_reason
+
+    def consolidate_session_by_id(
+        self, session_id: str, *, now: datetime | None = None
+    ) -> SessionRecord | None:
+        """Consolidate a session by ID, safe to call in a background worker after rollover."""
+        session, closed_at, end_reason = self._claim_consolidation_target(session_id, now)
+        if session is None or closed_at is None or end_reason is None:
+            return session
         return self._consolidate(session, closed_at, end_reason=end_reason)
 
     async def consolidate_session_by_id_async(
@@ -1918,23 +1735,9 @@ class ChatSession:
         """Consolidate a session by ID on the caller's event loop."""
         if cancellation_token is not None and cancellation_token.cancelled:
             raise RunCancelled("Run cancelled before starting.")
-        with self._pending_consolidation_lock:
-            if session_id in self._pending_consolidation_ids:
-                self._pending_consolidation_ids.remove(session_id)
-        session = next(
-            (item for item in self.memory.list_sessions() if item.id == session_id),
-            None,
-        )
-        if session is None:
+        session, closed_at, end_reason = self._claim_consolidation_target(session_id, now)
+        if session is None or closed_at is None or end_reason is None:
             return False
-        if session.summary or self.memory.reflection_withheld(session.id):
-            return False
-        end_reason = session.end_reason or SessionEndReason.INACTIVITY
-        closed_at = (
-            now
-            or (datetime.fromisoformat(session.ended_at) if session.ended_at else None)
-            or datetime.fromisoformat(session.last_activity_at)
-        )
         await self._consolidate_async(
             session,
             closed_at,
@@ -1960,18 +1763,26 @@ class ChatSession:
                     self._pending_consolidation_ids.append(closed.id)
         return closed
 
-    def _current_session(self, now: datetime | None) -> SessionRecord:
+    def _resolve_active_session(
+        self, now: datetime | None
+    ) -> tuple[SessionRecord, datetime | None]:
         session = self.memory.active_session()
         if session is None:
-            return self.memory.start_session(now)
-        if self.memory.session_expired(session, now):
-            closed_at = datetime.fromisoformat(session.last_activity_at)
-            if self.defer_consolidation:
-                self._close_for_deferred_consolidation(
-                    session, closed_at, end_reason=SessionEndReason.INACTIVITY
-                )
-            else:
-                self._consolidate(session, closed_at, end_reason=SessionEndReason.INACTIVITY)
+            return self.memory.start_session(now), None
+        if not self.memory.session_expired(session, now):
+            return session, None
+        closed_at = datetime.fromisoformat(session.last_activity_at)
+        if self.defer_consolidation:
+            self._close_for_deferred_consolidation(
+                session, closed_at, end_reason=SessionEndReason.INACTIVITY
+            )
+            return self.memory.start_session(now), None
+        return session, closed_at
+
+    def _current_session(self, now: datetime | None) -> SessionRecord:
+        session, expired_at = self._resolve_active_session(now)
+        if expired_at is not None:
+            self._consolidate(session, expired_at, end_reason=SessionEndReason.INACTIVITY)
             return self.memory.start_session(now)
         return session
 
@@ -1981,22 +1792,14 @@ class ChatSession:
         *,
         cancellation_token: CancellationToken | None = None,
     ) -> SessionRecord:
-        session = self.memory.active_session()
-        if session is None:
-            return self.memory.start_session(now)
-        if self.memory.session_expired(session, now):
-            closed_at = datetime.fromisoformat(session.last_activity_at)
-            if self.defer_consolidation:
-                self._close_for_deferred_consolidation(
-                    session, closed_at, end_reason=SessionEndReason.INACTIVITY
-                )
-            else:
-                await self._consolidate_async(
-                    session,
-                    closed_at,
-                    end_reason=SessionEndReason.INACTIVITY,
-                    cancellation_token=cancellation_token,
-                )
+        session, expired_at = self._resolve_active_session(now)
+        if expired_at is not None:
+            await self._consolidate_async(
+                session,
+                expired_at,
+                end_reason=SessionEndReason.INACTIVITY,
+                cancellation_token=cancellation_token,
+            )
             return self.memory.start_session(now)
         return session
 
@@ -2200,13 +2003,13 @@ class ChatSession:
                 now=now,
             )
 
-    def _consolidate(
+    def _prepare_consolidation(
         self,
         session: SessionRecord,
-        now: datetime | None = None,
+        now: datetime | None,
         *,
         end_reason: SessionEndReason,
-    ) -> SessionRecord:
+    ) -> _ConsolidationPlan | SessionRecord:
         if self.memory_mode is not MemoryMode.STANDARD:
             with self.memory.transaction():
                 return self.memory.close_session(session, end_reason=end_reason, now=now)
@@ -2241,6 +2044,26 @@ class ChatSession:
         agent = self._build_consolidation_agent(
             claims, output_type=ToolOutput(SessionReflection, strict=False)
         )
+        return _ConsolidationPlan(
+            already_closed=already_closed,
+            summarized=summarized,
+            chunks=chunks,
+            claims=claims,
+            static_case_json=static_case_json,
+            agent=agent,
+        )
+
+    def _consolidate(
+        self,
+        session: SessionRecord,
+        now: datetime | None = None,
+        *,
+        end_reason: SessionEndReason,
+    ) -> SessionRecord:
+        prepared = self._prepare_consolidation(session, now, end_reason=end_reason)
+        if isinstance(prepared, SessionRecord):
+            return prepared
+        agent = prepared.agent
         used_fallback = False
         reflection: SessionReflection | None = None
         # Each part returns the reflection updated, but its links are merged rather than
@@ -2248,9 +2071,9 @@ class ChatSession:
         links: dict[str, list[str]] = {}
         unlinks: dict[str, list[str]] = {}
         try:
-            for index, chunk in enumerate(chunks):
+            for index, chunk in enumerate(prepared.chunks):
                 chunk_history = self._consolidation_chunk_history(
-                    static_case_json, index, len(chunks), reflection
+                    prepared.static_case_json, index, len(prepared.chunks), reflection
                 )
                 try:
                     reflection = agent.run_sync(
@@ -2264,7 +2087,7 @@ class ChatSession:
                         raise
                     used_fallback = True
                     agent = self._build_consolidation_agent(
-                        claims, output_type=self._fallback_reflection_output_type()
+                        prepared.claims, output_type=self._fallback_reflection_output_type()
                     )
                     reflection = agent.run_sync(
                         chunk,
@@ -2280,16 +2103,16 @@ class ChatSession:
             if getattr(error, "fatal", False):
                 raise
             return self._commit_consolidation_failure(
-                session, already_closed, error, end_reason=end_reason, now=now
+                session, prepared.already_closed, error, end_reason=end_reason, now=now
             )
         assert reflection is not None
         return self._commit_consolidation(
             session,
-            already_closed,
+            prepared.already_closed,
             reflection,
             links,
             unlinks,
-            summarized,
+            prepared.summarized,
             end_reason=end_reason,
             now=now,
         )
@@ -2304,40 +2127,18 @@ class ChatSession:
     ) -> SessionRecord:
         if cancellation_token is not None and cancellation_token.cancelled:
             raise RunCancelled("Run cancelled before starting.")
-        if self.memory_mode is not MemoryMode.STANDARD:
-            with self.memory.transaction():
-                return self.memory.close_session(session, end_reason=end_reason, now=now)
-        already_closed = session.ended_at is not None
-        formulation = self.memory.load_formulation()
-        summarized = self.memory.consolidation_round_ids(session.id)
-        chunks = _transcript_chunks(
-            self.memory.consolidation_rounds(session.id),
-            max_chunk_chars=self._consolidation_chunk_chars(),
-        )
-        if not chunks or self.memory.reflection_withheld(session.id):
-            with self.memory.transaction():
-                if not already_closed:
-                    self._expire_proposed_focus(now)
-                return self.memory.close_session(session, end_reason=end_reason, now=now)
-        claims = self.memory.consolidation_claims(session.id)
-        static_case_json = json.dumps(
-            {
-                "existing_formulation": formulation.model_dump(mode="json"),
-                "available_claims": [item.model_dump(mode="json") for item in claims],
-            },
-            ensure_ascii=False,
-        )
-        agent = self._build_consolidation_agent(
-            claims, output_type=ToolOutput(SessionReflection, strict=False)
-        )
+        prepared = self._prepare_consolidation(session, now, end_reason=end_reason)
+        if isinstance(prepared, SessionRecord):
+            return prepared
+        agent = prepared.agent
         used_fallback = False
         reflection: SessionReflection | None = None
         links: dict[str, list[str]] = {}
         unlinks: dict[str, list[str]] = {}
         try:
-            for index, chunk in enumerate(chunks):
+            for index, chunk in enumerate(prepared.chunks):
                 chunk_history = self._consolidation_chunk_history(
-                    static_case_json, index, len(chunks), reflection
+                    prepared.static_case_json, index, len(prepared.chunks), reflection
                 )
                 try:
                     reflection = (
@@ -2356,7 +2157,7 @@ class ChatSession:
                         raise
                     used_fallback = True
                     agent = self._build_consolidation_agent(
-                        claims, output_type=self._fallback_reflection_output_type()
+                        prepared.claims, output_type=self._fallback_reflection_output_type()
                     )
                     reflection = (
                         await agent.run(
@@ -2374,16 +2175,16 @@ class ChatSession:
             if getattr(error, "fatal", False):
                 raise
             return self._commit_consolidation_failure(
-                session, already_closed, error, end_reason=end_reason, now=now
+                session, prepared.already_closed, error, end_reason=end_reason, now=now
             )
         assert reflection is not None
         return self._commit_consolidation(
             session,
-            already_closed,
+            prepared.already_closed,
             reflection,
             links,
             unlinks,
-            summarized,
+            prepared.summarized,
             end_reason=end_reason,
             now=now,
         )
@@ -2478,7 +2279,7 @@ def _is_self_contained_query(text: str) -> bool:
     content_words = [
         word
         for word in re.findall(r"[^\W\d_]+", text.casefold())
-        if len(word) >= 3 and word not in _QUERY_STOPWORDS
+        if len(word) >= 3 and word not in STOPWORDS
     ]
     if len(content_words) >= SELF_CONTAINED_QUERY_MIN_CONTENT_WORDS:
         return True
@@ -2490,7 +2291,7 @@ def _is_self_contained_query(text: str) -> bool:
         subject_words = [
             word
             for word in re.findall(r"[^\W\d_]+", without_cue.casefold())
-            if len(word) >= 3 and word not in _QUERY_STOPWORDS
+            if len(word) >= 3 and word not in STOPWORDS
         ]
         return len(subject_words) >= 3
     return False
@@ -3136,7 +2937,7 @@ def _check_forget_content(
     terms: list[str] = []
     for raw_term in topic_terms or []:
         normalized = _normalized(raw_term)
-        if len(normalized) < 2 or not _memory_tokens(normalized):
+        if len(normalized) < 2 or not tokenize(normalized):
             raise ModelRetry("Each topic_term must name a concrete word or phrase.")
         if not (_quote_in_text(normalized, user_text) or memory.has_user_quote(normalized)):
             raise ModelRetry(
@@ -3175,7 +2976,9 @@ def _record_tool_call(actions: TurnActions, name: str) -> None:
 def _bounded_lookup(
     payload: dict[str, object], *, max_chars: int = MAX_LOOKUP_CHARS
 ) -> dict[str, object]:
-    result = json.loads(json.dumps(payload, ensure_ascii=False))
+    result: dict[str, object] = {
+        key: list(value) if isinstance(value, list) else value for key, value in payload.items()
+    }
     # Archived rounds and session summaries stay longer than claims, hypotheses, and conflicts.
     removable = (
         "user_reports",

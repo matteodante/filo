@@ -10,20 +10,15 @@ import pytest
 
 from filo.telegram_service import (
     BACKGROUND_LOG_FLAG,
-    LEGACY_LAUNCHD_PLIST,
-    LEGACY_SYSTEMD_UNIT,
-    LEGACY_WINDOWS_TASK,
     LOG_FILE_NAME,
     SERVICE_LABEL,
     SYSTEMD_UNIT,
     WINDOWS_ENV_FILE,
-    WINDOWS_LAUNCHER,
     WINDOWS_TASK,
     TelegramServiceError,
-    _atomic_write,
     install,
-    legacy_definition,
     linux_linger_status,
+    load_windows_env_file,
     restart,
     status,
     uninstall,
@@ -274,8 +269,6 @@ def test_windows_task_xml_direct_exec_env_json_status_restart_and_uninstall(
     runner = FakeRunner()
     data_dir = tmp_path / "data %TEMP% dir"
     data_dir.mkdir()
-    legacy_launcher = data_dir / WINDOWS_LAUNCHER
-    legacy_launcher.write_text("@echo off\r\n", encoding="utf-8")
     command = [
         r"C:\Program Files\Filo\filo.exe",
         "--data-dir",
@@ -332,7 +325,6 @@ def test_windows_task_xml_direct_exec_env_json_status_restart_and_uninstall(
     assert root.findtext("t:Settings/t:RestartOnFailure/t:Count", namespaces=TASK_NS) == "999"
 
     # Direct Exec of filo.exe without cmd.exe wrapper (no orphan python on /End or %VAR% expansion).
-    assert not legacy_launcher.exists()
     assert root.findtext("t:Actions/t:Exec/t:Command", namespaces=TASK_NS) == command[0]
     expected_args = subprocess.list2cmdline([*command[1:], BACKGROUND_LOG_FLAG])
     assert root.findtext("t:Actions/t:Exec/t:Arguments", namespaces=TASK_NS) == expected_args
@@ -356,8 +348,6 @@ def test_windows_task_xml_direct_exec_env_json_status_restart_and_uninstall(
     assert ["schtasks.exe", "/End", "/TN", WINDOWS_TASK] in runner.commands
     assert runner.commands[-1] == ["schtasks.exe", "/Run", "/TN", WINDOWS_TASK]
 
-    # Drop a legacy launcher too to ensure uninstall cleans up both env JSON and legacy .cmd.
-    legacy_launcher.write_text("@echo off\r\n", encoding="utf-8")
     assert uninstall(platform="win32", data_dir=data_dir, runner=runner) is True
     assert runner.commands[-1] == [
         "schtasks.exe",
@@ -367,7 +357,6 @@ def test_windows_task_xml_direct_exec_env_json_status_restart_and_uninstall(
         "/F",
     ]
     assert not env_file.exists()
-    assert not legacy_launcher.exists()
 
 
 def test_windows_install_skips_end_when_task_is_not_running(tmp_path: Path) -> None:
@@ -496,14 +485,11 @@ def test_windows_uninstall_reports_missing_task(tmp_path: Path) -> None:
             return super().__call__(command, **kwargs)
 
     runner = MissingTaskRunner()
-    orphaned_launcher = tmp_path / WINDOWS_LAUNCHER
-    orphaned_launcher.write_text("@echo off\r\n", encoding="utf-8")
     orphaned_env = tmp_path / WINDOWS_ENV_FILE
     orphaned_env.write_text("{}\n", encoding="utf-8")
 
     assert uninstall(platform="win32", data_dir=tmp_path, runner=runner) is False
     assert all("/Delete" not in command for command in runner.commands)
-    assert not orphaned_launcher.exists()
     assert not orphaned_env.exists()
 
 
@@ -513,35 +499,6 @@ def test_macos_status_reports_a_loaded_but_crashing_job_as_not_running(tmp_path:
         return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
 
     assert status(platform="darwin", home=tmp_path, runner=runner).running is False
-
-
-def test_a_leftover_therapist_listener_is_found(tmp_path: Path) -> None:
-    assert legacy_definition(platform="darwin", home=tmp_path) is None
-    plist = tmp_path / "Library" / "LaunchAgents" / LEGACY_LAUNCHD_PLIST
-    plist.parent.mkdir(parents=True)
-    plist.write_text("<plist/>")
-    assert legacy_definition(platform="darwin", home=tmp_path) == plist
-
-    unit = tmp_path / ".config" / "systemd" / "user" / LEGACY_SYSTEMD_UNIT
-    unit.parent.mkdir(parents=True)
-    unit.write_text("[Unit]")
-    assert legacy_definition(platform="linux", home=tmp_path) == unit
-
-    query_cmd = ("schtasks.exe", "/Query", "/TN", LEGACY_WINDOWS_TASK)
-    present_runner = FakeRunner({query_cmd: 0})
-    absent_runner = FakeRunner({query_cmd: 1})
-
-    assert (
-        legacy_definition(platform="win32", home=tmp_path, runner=present_runner)
-        == f"Task Scheduler: {LEGACY_WINDOWS_TASK}"
-    )
-    assert present_runner.commands == [list(query_cmd)]
-    assert legacy_definition(platform="win32", home=tmp_path, runner=absent_runner) is None
-
-    def missing_schtasks(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        raise FileNotFoundError("schtasks.exe not found")
-
-    assert legacy_definition(platform="win32", home=tmp_path, runner=missing_schtasks) is None
 
 
 def test_linux_linger_status() -> None:
@@ -574,43 +531,37 @@ def test_linux_linger_status() -> None:
     assert unused_runner.commands == []
 
 
-def test_atomic_write_syncs_restricts_before_replace_and_cleans_up_on_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from filo._fs import restrict_owner_only as real_restrict
+def test_load_windows_env_file_filters_unsafe_and_malformed_entries(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.json"
+    assert load_windows_env_file(missing) == {}
 
-    events: list[str] = []
-    real_fsync = os.fsync
-    real_replace = os.replace
+    broken = tmp_path / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    assert load_windows_env_file(broken) == {}
 
-    def tracked_fsync(fd: int) -> None:
-        events.append("fsync")
-        real_fsync(fd)
+    non_dict = tmp_path / "list.json"
+    non_dict.write_text('["a"]', encoding="utf-8")
+    assert load_windows_env_file(non_dict) == {}
 
-    def tracked_restrict(path: Path, *, is_dir: bool = False) -> None:
-        events.append("restrict_owner_only")
-        real_restrict(path, is_dir=is_dir)
-
-    def tracked_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
-        events.append("replace")
-        real_replace(src, dst)
-
-    monkeypatch.setattr("filo.telegram_service.os.fsync", tracked_fsync)
-    monkeypatch.setattr("filo.telegram_service.restrict_owner_only", tracked_restrict)
-    monkeypatch.setattr("filo.telegram_service.os.replace", tracked_replace)
-
-    target = tmp_path / "unit.service"
-    _atomic_write(target, b"hello")
-
-    assert target.read_bytes() == b"hello"
-    assert events == ["fsync", "restrict_owner_only", "replace"]
-
-    def failing_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
-        raise OSError("simulated replace failure")
-
-    monkeypatch.setattr("filo.telegram_service.os.replace", failing_replace)
-    with pytest.raises(OSError, match="simulated replace failure"):
-        _atomic_write(target, b"updated")
-
-    assert target.read_bytes() == b"hello"
-    assert list(tmp_path.iterdir()) == [target]
+    env_file = tmp_path / WINDOWS_ENV_FILE
+    env_file.write_text(
+        json.dumps(
+            {
+                "FILO_LOCAL_BASE_URL": "http://localhost:8080/v1",
+                "PYTHONUNBUFFERED": "1",
+                "OPENAI_API_KEY": "secret",
+                "TELEGRAM_BOT_TOKEN": "secret",
+                "BAD-NAME": "value",
+                "EMPTY": "",
+                "NON_STR": 123,
+                "NEWLINE": "a\nb",
+                "CRED_URL": "http://user:pass@example.invalid/v1",
+                "QUERY_URL": "http://example.invalid/v1?token=abc",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_windows_env_file(env_file) == {
+        "FILO_LOCAL_BASE_URL": "http://localhost:8080/v1",
+        "PYTHONUNBUFFERED": "1",
+    }

@@ -21,7 +21,7 @@ from typing import Any, TypeGuard
 import httpx2
 
 from filo.chat import ChatSession, ChatTurn, TurnStreamEvent, TurnStreamKind, crisis_resources
-from filo.failures import _PROVIDER_ALIASES, classify
+from filo.failures import classify, session_model_name
 from filo.memory import MemoryMode, MemoryStore, TelegramDelivery
 from filo.recap import DEFAULT_RECAP_WEEKS, build_recap, render_recap
 from filo.wellbeing import wellbeing_command, wellbeing_offer
@@ -48,10 +48,6 @@ TOOL_TRACE_LIMIT = 800
 # invalid or revoked token (401, 404) is fatal instead, and anything ambiguous,
 # such as 408, 429 or 5xx, is retried.
 PERMANENT_DELIVERY_ERRORS = frozenset({400, 403})
-# Compatibility hook for unmodified external test suites that patch
-# ``filo.telegram.urlopen`` with an ``httpx2.BaseTransport`` double. Production
-# leaves this ``None`` and always uses ``httpx2.Client``'s pooled transport.
-urlopen: httpx2.BaseTransport | None = None
 
 _BARE_HTML_ATTR = r"[A-Za-z_:][A-Za-z0-9_.:-]*"
 _KV_HTML_ATTR = r"""[A-Za-z_:][A-Za-z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
@@ -114,7 +110,6 @@ class TelegramBot:
         self._token = token
         self._base_url = f"{API_ROOT}/bot{token}"
         self._transport = transport
-        effective_transport = transport if transport is not None else urlopen
         self._client = httpx2.Client(
             headers={
                 "Content-Type": "application/json",
@@ -122,7 +117,7 @@ class TelegramBot:
             },
             timeout=_request_timeout(DEFAULT_REQUEST_TIMEOUT_SECONDS),
             limits=DEFAULT_POOL_LIMITS,
-            transport=effective_transport,
+            transport=transport,
         )
 
     def close(self) -> None:
@@ -248,13 +243,6 @@ class TelegramBot:
                 json=payload,
                 timeout=_request_timeout(timeout),
             )
-        except httpx2.HTTPStatusError as error:
-            description, error_code, retry_after = _response_error_details(error.response)
-            raise TelegramError(
-                f"Telegram API rejected the request: {self._sanitize_text(description)}",
-                error_code=error_code,
-                retry_after=retry_after,
-            ) from None
         except (httpx2.HTTPError, OSError, ValueError) as error:
             # Covers timeouts, connection resets, TLS failures, incomplete reads,
             # protocol errors, and transport errors. Only the class name is kept:
@@ -371,11 +359,7 @@ class TelegramChannel:
                     old_bot = self.bot
                     transport = getattr(old_bot, "_transport", None)
                     _close_bot(old_bot)
-                    self.bot = (
-                        TelegramBot(token.decode(), transport=transport)
-                        if transport is not None
-                        else TelegramBot(token.decode())
-                    )
+                    self.bot = TelegramBot(token.decode(), transport=transport)
                     self.allowed_user_id = state.telegram_allowed_user_id
                     self._configured_as = self._configuration()
         finally:
@@ -890,7 +874,14 @@ class TelegramChannel:
             cause = error.__cause__
             cause_note = f" <- {type(cause).__name__}" if cause is not None else ""
             locale = getattr(self.session, "locale", "en-US") or "en-US"
-            failure = classify(error, model=self._model_name(), locale=locale)
+            default_model: str | None = None
+            with suppress(Exception):
+                default_model = self.config_store.load_app_state().default_model
+            failure = classify(
+                error,
+                model=session_model_name(self.session, default_model),
+                locale=locale,
+            )
             # Kind and classes only, never the message: a provider can echo conversation
             # content in an error, and this log is plain text.
             print(
@@ -913,40 +904,6 @@ class TelegramChannel:
         # An ephemeral turn commits to memory only; its replies are queued by
         # the caller once the turn has returned, never inside that commit.
         return True, not self._ephemeral
-
-    def _model_name(self) -> str | None:
-        configured = getattr(self.session, "configured_model", None)
-        if isinstance(configured, str) and configured.strip():
-            return configured.strip()
-        model = getattr(self.session, "model", None)
-        if isinstance(model, str) and model.strip():
-            return model.strip()
-        state_model: str | None = None
-        with suppress(Exception):
-            state_model = self.config_store.load_app_state().default_model
-        if model is not None:
-            system = getattr(model, "system", None)
-            name = getattr(model, "model_name", None)
-            if system not in {"function", "test"} and not (
-                isinstance(name, str) and name.startswith("function:")
-            ):
-                # `local:` uses OpenAIChatModel whose system is "openai"; keep the
-                # configured `local:` provider prefix when it matches.
-                if (
-                    isinstance(state_model, str)
-                    and state_model.startswith("local:")
-                    and (not isinstance(name, str) or state_model == f"local:{name}")
-                ):
-                    return state_model
-                if isinstance(name, str) and name:
-                    prefix, sep, _rest = name.partition(":")
-                    if sep and prefix.strip().lower() in _PROVIDER_ALIASES:
-                        return name
-                    if isinstance(system, str) and system:
-                        return f"{system}:{name}"
-        if isinstance(state_model, str) and state_model.strip():
-            return state_model.strip()
-        return None
 
     def _memory_changed(self) -> str:
         return (
@@ -1055,169 +1012,16 @@ class TelegramChannel:
         )
 
     def _case(self) -> str:
-        formulation = self.store.load_formulation()
-        labels = {
-            "presenting_concerns": "Concerns",
-            "situations_and_triggers": "Situations and triggers",
-            "emotions_and_body": "Emotions and body",
-            "meanings_and_thoughts": "Meanings and thoughts",
-            "actions_and_coping": "Actions and coping",
-            "short_term_consequences": "Short-term consequences",
-            "longer_term_consequences": "Longer-term consequences",
-            "relationship_patterns": "Relationships",
-            "maintaining_factors": "Maintaining factors",
-            "strengths_and_protective_factors": "Strengths",
-            "exceptions": "Exceptions",
-            "course_and_duration": "Course",
-            "functioning_impact": "Impact",
-            "user_explanation": "User explanation",
-            "social_and_cultural_context": "Social and cultural context",
-            "prior_helpful_or_harmful_support": "Helpful or harmful support",
-            "preferred_help": "Preferences",
-            "process_preferences": "Conversation preferences",
-            "open_hypotheses": "Open hypotheses",
-            "shared_hypotheses": "Shared hypotheses",
-            "open_questions": "Open questions",
-        }
-        lines = ["SHARED FORMULATION"]
-        if formulation.accepted_focus:
-            lines.append(f"Focus: {formulation.accepted_focus}")
-        if formulation.proposed_focus:
-            lines.append(f"Proposed focus: {formulation.proposed_focus}")
-        for field, label in labels.items():
-            values = getattr(formulation, field)
-            if not values:
-                continue
-            lines.append(f"\n{label}")
-            evidence = formulation.evidence.get(field, [])
-            lines.extend(
-                f"• {value}" + (f" [evidence: {evidence[index]}]" if index < len(evidence) else "")
-                for index, value in enumerate(values)
-            )
-        if len(lines) == 1:
-            lines.append("It has not been built yet.")
-        lines.append("\nInterpretations remain hypotheses until you confirm them.")
-        return "\n".join(lines)
+        return format_case(self.store)
 
     def _memory(self, argument: str | None) -> str:
-        items = self.store.list_claims()
-        page, selected, pages = _page(items, argument, MEMORY_PAGE_SIZE)
-        title = f"ACTIVE MEMORY · page {page}/{pages}"
-        if not selected:
-            return title + "\nNo active items."
-        lines = [title]
-        for item in selected:
-            evidence = ", ".join(
-                f"{reference.message_id}: {reference.quote or '[no exact quote]'}"
-                for reference in item.evidence
-            )
-            lines.append(
-                f"\n{item.id} · {item.kind.value} · "
-                f"{item.origin.value} · {item.fit.value} · {item.lifecycle.value}\n"
-                f"{item.content}\nEvidence: {evidence} · updated {_date(item.last_seen_at)}"
-            )
-        lines.append("\nArchived and superseded items are excluded. Use /memory N to change page.")
-        return "\n".join(lines)
+        return format_memory(self.store, argument)
 
     def _sessions(self, argument: str | None) -> str:
-        sessions = self.store.list_sessions()
-        if argument:
-            found = next((item for item in sessions if item.id == argument), None)
-            if found is not None or not argument.isdecimal():
-                return self._session_detail(found)
-        page, selected, pages = _page(sessions, argument, SESSION_PAGE_SIZE)
-        title = f"SESSIONS · page {page}/{pages}"
-        if not selected:
-            return title + "\nNo sessions."
-        lines = [title]
-        for item in selected:
-            state = "active" if item.ended_at is None else "closed"
-            summary = item.summary or "summary not available yet"
-            lines.append(f"\n{item.id} · {_date(item.started_at)} · {state}\n{summary}")
-        lines.append("\nUse /sessions N for a page or /sessions ID for details.")
-        return "\n".join(lines)
-
-    def _session_detail(self, session: Any) -> str:
-        if session is None:
-            return "Session not found."
-        labels = (
-            "Summary",
-            "Themes",
-            "User-defined concerns",
-            "Meaningful changes",
-            "Interventions discussed",
-            "What was tried",
-            "Outcomes",
-            "Unwanted effects",
-            "Process feedback",
-            "Support choices",
-            "Open questions",
-            "Risk and safety notes",
-        )
-        lines = [
-            f"SESSION {session.id}",
-            f"{_date(session.started_at)} → "
-            + (_date(session.ended_at) if session.ended_at else "active"),
-        ]
-        values = (
-            session.summary,
-            session.themes,
-            session.user_defined_concerns,
-            session.meaningful_changes,
-            session.interventions_discussed,
-            session.tried,
-            session.outcomes,
-            session.unwanted_effects,
-            session.process_feedback,
-            session.support_choices,
-            session.open_questions,
-            session.risk_notes,
-        )
-        for label, value in zip(labels, values, strict=True):
-            if value:
-                content = (
-                    "\n".join(f"• {item}" for item in value) if isinstance(value, list) else value
-                )
-                lines.append(f"\n{label}\n{content}")
-        if session.consolidation_error:
-            lines.append(f"\nConsolidation failed: {session.consolidation_error}")
-        if session.end_reason:
-            lines.append(f"\nClosed because: {session.end_reason.value}")
-        return "\n".join(lines)
+        return format_sessions(self.store, argument)
 
     def _interventions(self, argument: str | None) -> str:
-        items = self.store.list_interventions()
-        page, selected, pages = _page(items, argument, INTERVENTION_PAGE_SIZE)
-        title = f"INTERVENTIONS · page {page}/{pages}"
-        if not selected:
-            return title + "\nNo recorded interventions."
-        lines = [title]
-        for item in selected:
-            details = [
-                f"\n{item.id} · {_status_label(item.state.value)}",
-                f"Method: {item.skill}",
-                item.description,
-            ]
-            if item.planned_for:
-                details.append(f"Planned for: {item.planned_for}")
-            if item.if_then_plan:
-                details.append(f"If-then plan: {item.if_then_plan}")
-            if item.prediction:
-                details.append(f"Prediction: {item.prediction}")
-            if item.outcome:
-                details.append(f"Outcome: {item.outcome}")
-            if item.user_appraisal:
-                details.append(f"Appraisal: {item.user_appraisal}")
-            if item.unwanted_effects:
-                details.append(f"Unwanted effects: {item.unwanted_effects}")
-            details.append(f"Decision: {item.decision.value}")
-            if item.linked_claim_ids:
-                details.append("Linked claims: " + ", ".join(item.linked_claim_ids))
-            if item.follow_up_information:
-                details.append(f"Follow-up: {item.follow_up_information}")
-            lines.extend(details)
-        lines.append("\nUse /interventions N to change page.")
-        return "\n".join(lines)
+        return format_interventions(self.store, argument)
 
     def _privacy(self) -> str:
         state = self.config_store.load_app_state()
@@ -1317,6 +1121,174 @@ class TelegramChannel:
 
     def _unknown_command(self) -> str:
         return "Unknown command. Use /help."
+
+
+def format_case(store: MemoryStore) -> str:
+    formulation = store.load_formulation()
+    labels = {
+        "presenting_concerns": "Concerns",
+        "situations_and_triggers": "Situations and triggers",
+        "emotions_and_body": "Emotions and body",
+        "meanings_and_thoughts": "Meanings and thoughts",
+        "actions_and_coping": "Actions and coping",
+        "short_term_consequences": "Short-term consequences",
+        "longer_term_consequences": "Longer-term consequences",
+        "relationship_patterns": "Relationships",
+        "maintaining_factors": "Maintaining factors",
+        "strengths_and_protective_factors": "Strengths",
+        "exceptions": "Exceptions",
+        "course_and_duration": "Course",
+        "functioning_impact": "Impact",
+        "user_explanation": "User explanation",
+        "social_and_cultural_context": "Social and cultural context",
+        "prior_helpful_or_harmful_support": "Helpful or harmful support",
+        "preferred_help": "Preferences",
+        "process_preferences": "Conversation preferences",
+        "open_hypotheses": "Open hypotheses",
+        "shared_hypotheses": "Shared hypotheses",
+        "open_questions": "Open questions",
+    }
+    lines = ["SHARED FORMULATION"]
+    if formulation.accepted_focus:
+        lines.append(f"Focus: {formulation.accepted_focus}")
+    if formulation.proposed_focus:
+        lines.append(f"Proposed focus: {formulation.proposed_focus}")
+    for field, label in labels.items():
+        values = getattr(formulation, field)
+        if not values:
+            continue
+        lines.append(f"\n{label}")
+        evidence = formulation.evidence.get(field, [])
+        lines.extend(
+            f"• {value}" + (f" [evidence: {evidence[index]}]" if index < len(evidence) else "")
+            for index, value in enumerate(values)
+        )
+    if len(lines) == 1:
+        lines.append("It has not been built yet.")
+    lines.append("\nInterpretations remain hypotheses until you confirm them.")
+    return "\n".join(lines)
+
+
+def format_memory(store: MemoryStore, argument: str | None = None) -> str:
+    items = store.list_claims()
+    page, selected, pages = _page(items, argument, MEMORY_PAGE_SIZE)
+    title = f"ACTIVE MEMORY · page {page}/{pages}"
+    if not selected:
+        return title + "\nNo active items."
+    lines = [title]
+    for item in selected:
+        evidence = ", ".join(
+            f"{reference.message_id}: {reference.quote or '[no exact quote]'}"
+            for reference in item.evidence
+        )
+        lines.append(
+            f"\n{item.id} · {item.kind.value} · "
+            f"{item.origin.value} · {item.fit.value} · {item.lifecycle.value}\n"
+            f"{item.content}\nEvidence: {evidence} · updated {_date(item.last_seen_at)}"
+        )
+    lines.append("\nArchived and superseded items are excluded. Use /memory N to change page.")
+    return "\n".join(lines)
+
+
+def format_sessions(store: MemoryStore, argument: str | None = None) -> str:
+    sessions = store.list_sessions()
+    if argument:
+        found = next((item for item in sessions if item.id == argument), None)
+        if found is not None or not argument.isdecimal():
+            return _session_detail(found)
+    page, selected, pages = _page(sessions, argument, SESSION_PAGE_SIZE)
+    title = f"SESSIONS · page {page}/{pages}"
+    if not selected:
+        return title + "\nNo sessions."
+    lines = [title]
+    for item in selected:
+        state = "active" if item.ended_at is None else "closed"
+        summary = item.summary or "summary not available yet"
+        lines.append(f"\n{item.id} · {_date(item.started_at)} · {state}\n{summary}")
+    lines.append("\nUse /sessions N for a page or /sessions ID for details.")
+    return "\n".join(lines)
+
+
+def _session_detail(session: Any) -> str:
+    if session is None:
+        return "Session not found."
+    labels = (
+        "Summary",
+        "Themes",
+        "User-defined concerns",
+        "Meaningful changes",
+        "Interventions discussed",
+        "What was tried",
+        "Outcomes",
+        "Unwanted effects",
+        "Process feedback",
+        "Support choices",
+        "Open questions",
+        "Risk and safety notes",
+    )
+    lines = [
+        f"SESSION {session.id}",
+        f"{_date(session.started_at)} → "
+        + (_date(session.ended_at) if session.ended_at else "active"),
+    ]
+    values = (
+        session.summary,
+        session.themes,
+        session.user_defined_concerns,
+        session.meaningful_changes,
+        session.interventions_discussed,
+        session.tried,
+        session.outcomes,
+        session.unwanted_effects,
+        session.process_feedback,
+        session.support_choices,
+        session.open_questions,
+        session.risk_notes,
+    )
+    for label, value in zip(labels, values, strict=True):
+        if value:
+            content = "\n".join(f"• {item}" for item in value) if isinstance(value, list) else value
+            lines.append(f"\n{label}\n{content}")
+    if session.consolidation_error:
+        lines.append(f"\nConsolidation failed: {session.consolidation_error}")
+    if session.end_reason:
+        lines.append(f"\nClosed because: {session.end_reason.value}")
+    return "\n".join(lines)
+
+
+def format_interventions(store: MemoryStore, argument: str | None = None) -> str:
+    items = store.list_interventions()
+    page, selected, pages = _page(items, argument, INTERVENTION_PAGE_SIZE)
+    title = f"INTERVENTIONS · page {page}/{pages}"
+    if not selected:
+        return title + "\nNo recorded interventions."
+    lines = [title]
+    for item in selected:
+        details = [
+            f"\n{item.id} · {_status_label(item.state.value)}",
+            f"Method: {item.skill}",
+            item.description,
+        ]
+        if item.planned_for:
+            details.append(f"Planned for: {item.planned_for}")
+        if item.if_then_plan:
+            details.append(f"If-then plan: {item.if_then_plan}")
+        if item.prediction:
+            details.append(f"Prediction: {item.prediction}")
+        if item.outcome:
+            details.append(f"Outcome: {item.outcome}")
+        if item.user_appraisal:
+            details.append(f"Appraisal: {item.user_appraisal}")
+        if item.unwanted_effects:
+            details.append(f"Unwanted effects: {item.unwanted_effects}")
+        details.append(f"Decision: {item.decision.value}")
+        if item.linked_claim_ids:
+            details.append("Linked claims: " + ", ".join(item.linked_claim_ids))
+        if item.follow_up_information:
+            details.append(f"Follow-up: {item.follow_up_information}")
+        lines.extend(details)
+    lines.append("\nUse /interventions N to change page.")
+    return "\n".join(lines)
 
 
 def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:

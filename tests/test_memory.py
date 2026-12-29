@@ -933,23 +933,6 @@ def test_stale_hypothesis_is_not_linked_into_active_formulation(tmp_path) -> Non
     assert formulation == CaseFormulation(last_reviewed_at=formulation.last_reviewed_at)
 
 
-def test_therapist_data_directory_is_refused_without_modification(tmp_path) -> None:
-    legacy = tmp_path / "legacy"
-    legacy.mkdir(mode=0o755)
-    (legacy / "thera.db").write_bytes(b"legacy store")
-    (legacy / "memory.key").write_bytes(b"legacy key")
-    os.chmod(legacy / "memory.key", 0o644)
-    before = {path.name: (path.read_bytes(), path.stat().st_mode) for path in legacy.iterdir()}
-    directory_mode = legacy.stat().st_mode
-
-    with pytest.raises(MemoryError, match="Therapist store"):
-        MemoryStore(legacy)
-
-    after = {path.name: (path.read_bytes(), path.stat().st_mode) for path in legacy.iterdir()}
-    assert after == before
-    assert legacy.stat().st_mode == directory_mode
-
-
 def test_store_with_older_schema_marker_is_rejected_without_modification(tmp_path) -> None:
     store = MemoryStore(tmp_path)
     store._write_state("schema_version", b"3")

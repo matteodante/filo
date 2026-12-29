@@ -64,8 +64,12 @@ AI Act or medical-device obligations; that conclusion is part of the requested r
   keeping immediate-danger handling primary). These conversational behaviors are runtime and
   protocol instructions to the model, not hard deterministic code gates.
 - The first alpha support claim uses a personal ChatGPT Plus/Pro account through experimental
-  ChatGPT Codex OAuth. Other local and PydanticAI conversation providers remain technical escape
-  hatches and are not advertised or release-cleared.
+  ChatGPT Codex OAuth (`codex:gpt-6.2-sol`, labeled Tier 1 in setup). Setup also offers explicitly
+  labeled unevaluated Tier 2 API-key providers (Anthropic, OpenAI, Google Gemini, OpenRouter,
+  DeepSeek, with encrypted local key storage) and Tier 3 local providers (`local:` and `ollama:`),
+  and arbitrary PydanticAI conversation providers remain available via `--model` as technical
+  escape hatches; none of those paths carry an alpha support claim or a release-cleared evaluation
+  baseline.
 - The supported transports are the local CLI and one allowlisted private Telegram bot. Telegram
   transports message content; the maintainer receives no normal application data.
 

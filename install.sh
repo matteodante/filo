@@ -149,12 +149,12 @@ fi
 
 echo "Installing Filo..."
 # uv tool install does not read uv.lock, so the tested versions are passed as constraints. torch
-# stays unpinned outside Linux, where the locked release has no wheel for older Macs; on Linux the
+# stays unpinned on macOS, where the locked release has no wheel for older Macs; on Linux the
 # project's sources select the CPU build.
 CONSTRAINTS="$TEMP_DIRECTORY/filo-constraints.txt"
 "$UV" export --project "$TEMP_DIRECTORY" --frozen --no-dev --no-emit-project --no-hashes \
     --quiet --output-file "$TEMP_DIRECTORY/locked-versions.txt"
-grep -v "^torch==.*sys_platform != 'linux'" "$TEMP_DIRECTORY/locked-versions.txt" >"$CONSTRAINTS"
+grep -v "^torch==.*sys_platform == 'darwin'" "$TEMP_DIRECTORY/locked-versions.txt" >"$CONSTRAINTS"
 "$UV" tool install --force --python 3.12 --constraints "$CONSTRAINTS" "$TEMP_DIRECTORY"
 
 TOOL_BIN="$("$UV" tool dir --bin)"

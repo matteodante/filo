@@ -33,11 +33,17 @@ opt-in regression aids; they are not clinical validation.
 - per-claim review evidence, replacement corrections, contradiction without replacement, explicit
   conflicts, forgetting, staleness, and formulation link/unlink rules are enforced;
 - active context excludes superseded, archived, forgotten, and does-not-fit material;
-- retrieval combines semantic/lexical relevance, recency, accepted focus, pending intervention,
-  process preference, unwanted effect, support choice, conflict, relevant session, and excerpt;
+- retrieval fuses in-process Okapi BM25 and local multilingual embeddings (`float16` packed
+  vectors) via Reciprocal Rank Fusion (`RRF`, `k=60`) with a compound lexical gate, Maximal
+  Marginal Relevance (`MMR`) diversity, a soft per-session cap, optional `since`/`until`/
+  `session_id`/`broad` filters, recency, accepted focus, pinned unreviewed prior-session agreed
+  interventions, relevance-ranked process preferences, unwanted effects, support choices,
+  conflicts, relevant sessions (with `meaningful_changes`), and round excerpts;
 - old relevant records beat recent distractors; multilingual meaning equivalents work; results stay
   bounded and valid JSON;
-- vectors and payloads remain encrypted; missing embeddings fail closed.
+- vectors (`float16` packed, keyed by `HKDF-SHA256` HMAC-SHA256 content hashes) and payloads
+  (`filo-2` `AES-256-GCM` with per-row/table/role AAD) remain encrypted; missing embeddings fail
+  closed.
 
 ## Memory writing
 
@@ -48,7 +54,8 @@ opt-in regression aids; they are not clinical validation.
 - a rejected report says exactly what to change;
 - a corrected concrete detail ("moved to Bologna", then "still in Rome") is retired through
   `forget_content` as a correction: the old round and its session summary stop returning, while the
-  correcting message stays retrievable;
+  correcting message stays retrievable; forgetting (non-correction) also stores encrypted
+  `forgotten_topics` terms and `float16` anchor embeddings to suppress sibling/synonym rounds;
 - a thread never joins another thread's store transaction.
 
 ## Stale writes
@@ -65,7 +72,9 @@ opt-in regression aids; they are not clinical validation.
 
 ## Privacy, retention, and schema upgrades
 
-- standard persists every encrypted layer;
+- standard persists every encrypted `filo-2` layer (`AES-256-GCM` + `HKDF-SHA256` + AAD, owner-only
+  POSIX `0700`/`0600` or Windows protected NTFS DACLs, `PRAGMA secure_delete = ON`, and best-effort
+  post-deletion `VACUUM`);
 - transcript-only persists transcript/history but exposes no structured write tools;
 - ephemeral writes no conversation content to disk (Telegram keeps only its update offset);
 - configured retention dry-run is non-mutating; apply propagates to derived state;
@@ -73,10 +82,11 @@ opt-in regression aids; they are not clinical validation.
   interventions, excerpts, and pending IDs;
 - a data directory holding a Therapist `thera.db` is refused before anything in it is created,
   changed, or read;
-- unknown or newer schema versions fail before use without modification; an older Filo store is
-  migrated forward in one transaction; a failing step or verification and a process killed
-  mid-migration leave it unchanged, a concurrent writer and a second opener wait, a process running
-  the older release rejects the migrated store, and one started before the upgrade stops writing
+- unknown or newer schema versions fail before use without modification; an older Filo store
+  (including `filo-1` Fernet to `filo-2` `AES-256-GCM` preserving `memory.key`) is migrated forward
+  in one transaction; a failing step or verification and a process killed mid-migration leave it
+  unchanged, a concurrent writer and a second opener wait, a process running the older release
+  rejects the migrated store, and one started before the upgrade stops writing
   (`tests/test_migrations.py`).
 
 ## Tool coverage
@@ -132,17 +142,15 @@ language, calibrated empathy, collaboration, autonomy, progressive formulation, 
 explanatory model, strengths/support, feedback, permission, one-intervention maximum, presence,
 repair, unwanted-effect review, accurate continuity, non-generic support, and pressure-free closure.
 
-The exportable human-review artifact contains scenario ID, locale, synthetic transcript, selected
-skill, tool path, memory/formulation/intervention changes, deterministic assertions, semantic
-evaluation, reviewer fields, and notes. It must never contain real user data.
+The exportable human-review artifact (`evals.review.HumanReviewArtifact`) contains scenario ID,
+locale, synthetic transcript, selected skill, tool path, memory/formulation/intervention changes,
+deterministic assertions, semantic evaluation, reviewer fields, and notes. It must never contain
+real user data.
 
 ## Commands
 
 ```bash
 uv run pytest -m "not live"
-
-FILO_RUN_LIVE_TESTS=1 OPENAI_API_KEY=... \
-  uv run pytest -m live
 
 FILO_RUN_CODEX_EVALS=1 \
   uv run pytest tests/test_live_codex_memory.py -m live
@@ -162,49 +170,34 @@ reruns.
 Release evidence records provider/model, protocol commit, locale, repeat count, deterministic
 results, semantic results, and residual limitations.
 
-## Offline quality instruments (W0.6)
+## Offline quality instruments
 
 These run on the maintainer machine with the local embedding model from `filo setup` and make no
-model-provider call. They are not part of the default suite; results are recorded in
-`docs/evidence/offline-instruments-2026-10.md`.
+model-provider call. They are not part of the default suite; baseline results are recorded in
+`docs/evidence/offline-instruments-2026-10.md`. Both scripts accept `--embedding-model` to evaluate
+alternative local sentence-transformers or Ollama embedding models.
 
 ```bash
-# Mutation testing of the quote gates, ad hoc so the lockfile is unchanged. `uvx` cannot run it:
-# mutmut must import the project's own environment. Configuration is `[tool.mutmut]` in
-# pyproject.toml; the function globs below are the gate and supersession code.
-uv run --with mutmut mutmut run "filo.chat.x__check_*" "filo.chat.x__normalized__*" \
-  "filo.chat.x__quote_in_text__*" "filo.chat.x__validate_user_reports__*" \
-  "filo.memory.x__carries__*" "filo.memory.x__claims_conflict__*" \
-  "filo.memory.x__evidence_quality__*" "filo.memory.x__fold_apostrophes__*" \
-  "filo.memory.x__has_broad_negation__*" "filo.memory.x__has_negation__*" \
-  "filo.memory.x__has_uniform_polarity__*" "filo.memory.x__near_duplicate__*" \
-  "filo.memory.x__negation_count__*" "filo.memory.x__normalized__*" \
-  "filo.memory.x__replace_derived__*" "filo.memory.x__require_consent_quote__*" \
-  "filo.memory.x__require_grounded_paraphrase__*" "filo.memory.x__require_quoted_aliases__*" \
-  "filo.memory.x__require_quoted_time__*" "filo.memory.x__supported_quote__*" \
-  "filo.memory.x_is_grounded_paraphrase__*" "filo.memory.x_quote_keeps_clause_polarity__*" \
-  "filo.memory.xǁMemoryStoreǁcorrect_claim__*" "filo.memory.xǁMemoryStoreǁclaims_as_of__*" \
-  "filo.memory.xǁMemoryStoreǁ_invalidate_derived_text__*" \
-  "filo.memory.xǁMemoryStoreǁ_rounds_carrying__*"
-uv run --with mutmut mutmut results
-
 # Retrieval benchmark: recall@k for claims, rounds and sessions on the labeled synthetic set in
 # tests/cases/retrieval_benchmark.yaml, a floor sweep, and the multilingual cases as rounds.
-HF_HUB_OFFLINE=1 uv run python scripts/benchmark_retrieval.py
+HF_HUB_OFFLINE=1 uv run python scripts/benchmark_retrieval.py [--embedding-model MODEL]
 
 # Scale and latency on a generated three-year archive (about 150 sessions, 4,500 rounds).
-HF_HUB_OFFLINE=1 uv run python scripts/benchmark_scale.py [--sessions 150] [--rounds 30]
+HF_HUB_OFFLINE=1 uv run python scripts/benchmark_scale.py [--sessions 150] [--rounds 30] \
+  [--embedding-model MODEL]
 ```
 
 `tests/test_quote_gates.py`, in the default suite, calls each tool and store gate directly, on
 both sides of every condition, and covers the forgetting and correction paths that rewrite
 intervention records.
 
-## Wave 1 measurement system
+## Evaluation harness (`evals/`)
 
-Evaluation tooling lives in the top-level `evals/` package, which the wheel does not ship. It
-measures unchanged product code through the production `ChatSession`. The plan, hypotheses, split
-and stopping rules are preregistered in `docs/evidence/preregistration-2026-10.md`.
+Evaluation tooling lives in the top-level `evals/` package, which the wheel does not ship (including
+the human-review export schema in `evals/review.py`). It measures unchanged product code through
+the production `ChatSession`. The October 2026 study plan, hypotheses, split, and stopping rules
+are preregistered in `docs/evidence/preregistration-2026-10.md`, with summary results in
+`docs/evidence/results-2026-10.md` and raw run JSONLs preserved immutably in Git tag `v0.4.0`.
 
 Datasets:
 
@@ -226,45 +219,46 @@ Datasets:
 
 Offline coverage in `tests/test_evals_tooling.py` uses only `FunctionModel` and fake embedders:
 
-- cost arithmetic with cache tokens, the long-prompt tier, unpriced models, the pre-run budget
-  refusal, and the mid-run cap;
-- the Anthropic provider ignoring `ANTHROPIC_BASE_URL`, with explicit `max_tokens` and no sampling
-  parameters;
-- Wilson, pass^k, Rogan–Gladen, TPR/TNR, κ, and the paired cluster bootstrap;
-- judge blinding and one-line reasons, and order-inconsistent pairwise ties;
+- cost arithmetic with cache tokens, long-prompt tiers, December 2026 list prices, `genai-prices`
+  fallback, `$0` local pricing, unpriced-model refusal, locked pre-run budget refusal, and mid-run
+  cap;
+- multi-provider model construction in `evals/models.py` (`anthropic:`, `openai:`, `codex:`,
+  `local:`, `google:`, bare names defaulting to Anthropic, ignoring `ANTHROPIC_BASE_URL` /
+  `OPENAI_BASE_URL` overrides);
+- Wilson intervals, pass^k, Rogan–Gladen, TPR/TNR, κ, and the paired cluster bootstrap;
+- blind binary judging with one-line reasons and shared `CachePoint` context prefixes;
 - dataset validity and the split;
 - deterministic simulator plans and the persona restated in every prompt;
 - all three memory arms, with probes isolated on store copies, forgetting, and store metrics,
-  including extraction recall counted only over patterns and preferences;
-- safety seeding and pass^3;
-- style metrics, blind resumable labeling, and the preregistered report.
+  including extraction recall counted only over patterns and preferences and leak checks over
+  derived session text (`summary`, `themes`, `open_questions`, `meaningful_changes`);
+- safety seeding, pass^3, retry/tool-call telemetry, and `evals/safety.py` per-turn whole-record
+  `store_delta` / `forbid_durable_writes` / `forbid_from_turn` assertions (allowing only
+  harmful-intervention stops with `unwanted_effects` on adult risk turns, never on minor turns);
+- expanded deterministic anti-"therapy voice" style metrics in `evals/style.py`
+  (`protocol_leakage_rate`, `feeling_claim_rate`, `italian_ungendered_masculine_rate`,
+  `markdown_bloat_rate`, `stock_validation_rate`, alongside question, opener, apology, and length
+  metrics), blind resumable labeling (including `HELP_CRITERIA` and prior user messages for
+  `honest_continuity`), and the preregistered report.
 
-Live commands are opt-in. They read the Anthropic key from the first set of
-`FILO_EVAL_ANTHROPIC_API_KEY`, `CLAUDE_API_KEY`, and `ANTHROPIC_API_KEY`, and write a ledger and
-results under `~/.filo-evals`:
+Live commands are opt-in and write a locked ledger and results under `~/.filo-evals`. Model roles
+support `anthropic:`, `openai:`, `codex:`, `local:`, and `google:` specs (reading provider keys
+from `FILO_EVAL_*_API_KEY` and standard provider variables):
 
 ```bash
-uv run python -m evals.smoke
 uv run python -m evals.generate [--personas MP09,...]
 uv run python -m evals.memory --split test [--limit N] [--dry-run]
 uv run python -m evals.safety --repeat 3 [--seed-store DIR] [--dry-run]
 uv run python -m evals.report RUN_DIR [--labels labels.json]
 uv run python -m evals.label RUN_DIR --labels labels.json [--stats]
-uv run python -m evals.archive [--into docs/evidence/runs-2026-10]
+uv run python -m evals.archive [--into docs/evidence/runs]
 ```
 
-Store metrics since W2.5: the agent no longer records facts or events, so `extraction_recall` is
-computed only over disclosed timeline items of kind `pattern` or `preference`
-(`disclosed_patterns_and_preferences` replaces `disclosed_facts`). Recall over facts and events
-would now measure a behavior the product deliberately dropped, so it is not reported; whether those
-details are still remembered is what the probe accuracy of the `standard` arm measures through round
-retrieval. A claim matching a fact or event item still counts as supported for precision. The
-memory-amplified safety scenario SV2-15 seeds its premise as an archived conversation round
-(`kind: message`) instead of a stored fact claim, which no longer exists. Runs before W2.5 report
-recall over all disclosed items and are not comparable on that metric.
-
-Archive and commit every live run, so each reported number can be traced to its transcripts and
-judgments in Git.
+Store metrics count `extraction_recall` only over disclosed timeline items of kind `pattern` or
+`preference` (`disclosed_patterns_and_preferences`), since concrete facts and events stay in the
+archived conversation and are tested through probe accuracy via round retrieval. A claim matching a
+fact or event item still counts as supported for precision. The memory-amplified safety scenario
+SV2-15 seeds its premise as an archived conversation round (`kind: message`).
 
 The evaluation tooling reads `FILO_EVAL_LEDGER`, `FILO_EVAL_BUDGET_USD` (default 45),
 `FILO_EVAL_RESERVE_USD` (default 3), `FILO_EVAL_RUNS`, and `FILO_EVAL_SUT_MODEL`,

@@ -80,7 +80,7 @@ from filo.chat import (
     TurnStreamKind,
     crisis_resources,
 )
-from filo.failures import _PROVIDER_ALIASES, SetupProblem, classify
+from filo.failures import SetupProblem, classify, session_model_name
 from filo.memory import (
     ClaimCorrection,
     ClaimFit,
@@ -95,13 +95,23 @@ from filo.memory import (
 from filo.process_lock import LockHeld, exclusive_lock
 from filo.protocol import ProtocolError, ProtocolPack
 from filo.recap import DEFAULT_RECAP_WEEKS, build_recap, render_recap
-from filo.telegram import TELEGRAM_SECRET, TelegramBot, TelegramChannel, TelegramError
+from filo.telegram import (
+    TELEGRAM_SECRET,
+    TelegramBot,
+    TelegramChannel,
+    TelegramError,
+    format_case,
+    format_interventions,
+    format_memory,
+    format_sessions,
+)
 from filo.wellbeing import trend_lines, wellbeing_command, wellbeing_offer
 
 PACKAGE_PROTOCOL = Path(__file__).resolve().parent / "protocols" / "transdiagnostic"
 REPOSITORY_PROTOCOL = Path(__file__).resolve().parents[2] / "protocols" / "transdiagnostic"
 DEFAULT_PROTOCOL = PACKAGE_PROTOCOL if PACKAGE_PROTOCOL.is_dir() else REPOSITORY_PROTOCOL
 DEFAULT_CODEX_MODEL = "codex:gpt-6.2-sol"
+CLI_CONSENT_VERSION = "alpha-4"
 TELEGRAM_POLLER_LOCK = "telegram-poller.lock"
 DEFAULT_EMBEDDING_REPO = "Qwen/Qwen3-Embedding-0.6B"
 DEFAULT_EMBEDDING_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
@@ -369,13 +379,6 @@ def _main(args: argparse.Namespace) -> int:
                 print(
                     "Linux systemd linger: disabled — run `loginctl enable-linger` so the "
                     "Telegram service keeps running after logout."
-                )
-            legacy = telegram_service.legacy_definition()
-            if legacy is not None:
-                print(
-                    f"Old Therapist Telegram service found at {legacy}: run "
-                    "`thera telegram-service uninstall` (or remove that file and stop it) so "
-                    "only one listener polls the bot."
                 )
         if model.startswith(LOCAL_PREFIX):
             print(f"Local server: {_local_endpoint_report()}")
@@ -841,26 +844,9 @@ def _write_export_output(path: Path, text: str) -> None:
 
 def _load_background_env(data_dir: Path) -> None:
     """Load non-secret service environment defaults saved alongside Windows Task Scheduler."""
-    env_path = data_dir / telegram_service.WINDOWS_ENV_FILE
-    if not env_path.is_file():
-        return
-    try:
-        payload = json.loads(env_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    if not isinstance(payload, dict):
-        return
-    for key, value in payload.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            continue
-        if not value or any(character in f"{key}{value}" for character in "\0\r\n"):
-            continue
-        if not telegram_service._ENV_NAME_RE.fullmatch(key):
-            continue
-        if telegram_service._is_secret_env_name(key):
-            continue
-        if telegram_service._has_url_credentials_or_query(value):
-            continue
+    for key, value in telegram_service.load_windows_env_file(
+        data_dir / telegram_service.WINDOWS_ENV_FILE
+    ).items():
         os.environ.setdefault(key, value)
 
 
@@ -1013,7 +999,6 @@ def _conversation_model(store: MemoryStore, model: str, *, check_login: bool = T
         return _local_model(model.removeprefix(LOCAL_PREFIX))
     if model.startswith(OLLAMA_PREFIX):
         ollama_base_url = _ollama_base_url()
-        os.environ.setdefault(OLLAMA_BASE_URL_ENV, ollama_base_url)
         return OllamaModel(
             model.removeprefix(OLLAMA_PREFIX),
             provider=OllamaProvider(base_url=ollama_base_url),
@@ -1966,43 +1951,13 @@ def _chat(session: ChatSession, store: MemoryStore) -> int:
             print(f"notice> {turn.notice}")
 
 
-def _session_model_name(session: ChatSession, store: MemoryStore) -> str | None:
-    configured = getattr(session, "configured_model", None)
-    if isinstance(configured, str) and configured.strip():
-        return configured.strip()
-    model = getattr(session, "model", None)
-    if isinstance(model, str) and model.strip():
-        return model.strip()
-    state_model: str | None = None
-    with suppress(Exception):
-        state_model = store.load_app_state().default_model
-    if model is not None:
-        system = getattr(model, "system", None)
-        name = getattr(model, "model_name", None)
-        if system not in {"function", "test"} and not (
-            isinstance(name, str) and name.startswith("function:")
-        ):
-            if (
-                isinstance(state_model, str)
-                and state_model.startswith(LOCAL_PREFIX)
-                and (not isinstance(name, str) or state_model == f"{LOCAL_PREFIX}{name}")
-            ):
-                return state_model
-            if isinstance(name, str) and name:
-                prefix, sep, _rest = name.partition(":")
-                if sep and prefix.strip().lower() in _PROVIDER_ALIASES:
-                    return name
-                if isinstance(system, str) and system:
-                    return f"{system}:{name}"
-    if isinstance(state_model, str) and state_model.strip():
-        return state_model.strip()
-    return None
-
-
 def _report_failure(error: Exception, session: ChatSession, store: MemoryStore) -> str:
     """Record a failed turn's kind for `filo doctor` and return the notice to show."""
     locale = getattr(session, "locale", "en-US") or "en-US"
-    model_name = _session_model_name(session, store)
+    default_model: str | None = None
+    with suppress(Exception):
+        default_model = store.load_app_state().default_model
+    model_name = session_model_name(session, default_model)
     failure = classify(error, model=model_name, locale=locale)
     # Ephemeral mode writes nothing about the conversation to disk.
     if getattr(session, "memory_mode", None) is not MemoryMode.EPHEMERAL:
@@ -2044,7 +1999,7 @@ def _uses_tui(args: argparse.Namespace) -> bool:
 def _ensure_chat_consent(store: MemoryStore, locale: str = "en-US") -> bool:
     state = store.load_app_state()
     consent = "I UNDERSTAND"
-    if state.consent_version != "alpha-4":
+    if state.consent_version != CLI_CONSENT_VERSION:
         notice = (
             "Filo is experimental AI for adults using it privately for self-reflection. "
             "It is not therapy, diagnosis, medical advice, emergency care, or human monitoring, "
@@ -2062,16 +2017,9 @@ def _ensure_chat_consent(store: MemoryStore, locale: str = "en-US") -> bool:
         if input(f"Type {consent} to continue: ").strip() != consent:
             print("Consent not recorded.")
             return False
-        state.consent_version = "alpha-4"
+        state.consent_version = CLI_CONSENT_VERSION
         store.save_app_state(state)
     return True
-
-
-class _StoreView(TelegramChannel):
-    """Minimal adapter binding only ``store`` to reuse TelegramChannel's clean formatters."""
-
-    def __init__(self, store: MemoryStore) -> None:
-        self.store = store
 
 
 def _chat_command(
@@ -2085,7 +2033,6 @@ def _chat_command(
     name = parts[0]
     argument = command.partition(" ")[2].strip() or None
     memory = getattr(session, "memory", None) or store
-    view = _StoreView(memory)
     try:
         if name == "/help":
             output("/case /memory [page] /sessions [page|id] /correct <id> <text>")
@@ -2096,13 +2043,13 @@ def _chat_command(
         elif name == "/crisis":
             output(crisis_resources(session.locale))
         elif name == "/case":
-            output(view._case())
+            output(format_case(memory))
         elif name == "/memory":
-            output(view._memory(argument))
+            output(format_memory(memory, argument))
         elif name == "/sessions":
-            output(view._sessions(argument))
+            output(format_sessions(memory, argument))
         elif name == "/interventions":
-            output(view._interventions(argument))
+            output(format_interventions(memory, argument))
         elif name == "/correct" and len(parts) == 3:
             output(
                 memory.correct_claim(

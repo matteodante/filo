@@ -343,9 +343,9 @@ def codex_model(
         model_name,
         provider=FiloCodexProvider(
             tokens,
-            # Turns run on different event loops (the TUI uses a new worker thread per turn),
-            # and a pooled connection bound to a closed loop fails, so no connection is kept
-            # alive between requests.
+            # Sync CLI/Telegram callers run turns across separate event loops, and a pooled
+            # connection bound to a closed loop fails, so no connection is kept alive between
+            # requests.
             http_client=httpx2.AsyncClient(
                 timeout=httpx2.Timeout(600, connect=5),
                 limits=httpx2.Limits(max_keepalive_connections=0),
@@ -363,7 +363,6 @@ def _exchange_code(
     verifier: str,
     *,
     client: httpx2.Client | None = None,
-    transport: httpx2.BaseTransport | None = None,
 ) -> CodexCredential:
     token = _request_json(
         TOKEN_URL,
@@ -376,7 +375,6 @@ def _exchange_code(
         },
         form=True,
         client=client,
-        transport=transport,
     )
     return _credential_from_token(token)
 
@@ -384,7 +382,6 @@ def _exchange_code(
 def _refresh(
     refresh_token: str,
     *,
-    client: httpx2.Client | None = None,
     transport: httpx2.BaseTransport | None = None,
 ) -> CodexCredential:
     token = _request_json(
@@ -395,7 +392,6 @@ def _refresh(
             "client_id": CLIENT_ID,
         },
         form=True,
-        client=client,
         transport=transport,
     )
     return _credential_from_token(token)

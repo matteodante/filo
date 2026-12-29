@@ -8,11 +8,12 @@ preferred. Open an issue before major behavioral, protocol, dependency, or archi
 Use Python 3.12 or newer and `uv`:
 
 ```bash
-uv sync --all-groups --extra dev
-uv run ruff check src tests
-uv run ruff format --check src tests
+uv sync --locked --all-groups --extra dev
+uv run ruff check .
+uv run ruff format --check .
 uv run ty check src/filo
-uv run coverage run -m pytest -q
+uv audit --locked
+uv run coverage run -m pytest -m "not live" -q
 uv run coverage report
 uv run filo protocol validate
 uv build

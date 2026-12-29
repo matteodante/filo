@@ -29,7 +29,14 @@ from huggingface_hub import snapshot_download
 from pydantic_ai import Embedder
 
 from filo.cli import DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_REPO, _default_embedder
-from filo.memory import MIN_SEMANTIC_RELEVANCE, MemoryKind, MemoryStore, UserReport
+from filo.memory import (
+    MIN_ROUND_RELEVANCE,
+    MIN_SEMANTIC_RELEVANCE,
+    CaseContextResult,
+    MemoryKind,
+    MemoryStore,
+    UserReport,
+)
 
 CASES = Path(__file__).resolve().parents[1] / "tests" / "cases"
 START = datetime(2025, 10, 1, 18, tzinfo=UTC)
@@ -55,11 +62,11 @@ def _resolve_embedder(model_name: str) -> tuple[str, Embedder]:
     return label, Embedder(f"sentence-transformers:{path}")
 
 
-def _store(embedder: object, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> MemoryStore:
+def _store(embedder: Embedder, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> MemoryStore:
     return MemoryStore(
         ephemeral=True,
         embedding_model=embedding_model,
-        embedder=embedder,  # type: ignore[arg-type]
+        embedder=embedder,
     )
 
 
@@ -92,10 +99,17 @@ def build(store: MemoryStore, data: dict) -> dict[str, dict[str, set[str]]]:
             "claim": set(),
         }
         if claim := topic.get("claim"):
+            raw_kind = MemoryKind(claim["kind"])
+            if raw_kind is MemoryKind.PATTERN:
+                report_kind = MemoryKind.PATTERN
+            elif raw_kind is MemoryKind.PREFERENCE:
+                report_kind = MemoryKind.PREFERENCE
+            else:
+                raise ValueError(f"Unsupported benchmark claim kind: {claim['kind']!r}")
             (item,) = store.add_user_reports(
                 [
                     UserReport(
-                        kind=MemoryKind(claim["kind"]),
+                        kind=report_kind,
                         content=claim["quote"],
                         evidence_quote=claim["quote"],
                     )
@@ -118,11 +132,11 @@ def build(store: MemoryStore, data: dict) -> dict[str, dict[str, set[str]]]:
     return labels
 
 
-def _returned(context: object) -> dict[str, list[str]]:
+def _returned(context: CaseContextResult) -> dict[str, list[str]]:
     return {
-        "claim": [item.id for item in context.user_reports],  # type: ignore[attr-defined]
-        "round": [str(item.message_id) for item in context.relevant_excerpts],  # type: ignore[attr-defined]
-        "session": [item.id for item in context.relevant_sessions],  # type: ignore[attr-defined]
+        "claim": [item.id for item in context.user_reports],
+        "round": [str(item.message_id) for item in context.relevant_excerpts],
+        "session": [item.id for item in context.relevant_sessions],
     }
 
 
@@ -146,7 +160,9 @@ def _report(title: str, rows: dict[str, list[dict[str, float]]]) -> None:
         print(f"  {entity:8} n={len(values):3}  {cells}")
 
 
-def benchmark(embedder: object, data: dict, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> None:
+def benchmark(
+    embedder: Embedder, data: dict, embedding_model: str = DEFAULT_EMBEDDING_MODEL
+) -> None:
     store = _store(embedder, embedding_model)
     labels = build(store, data)
     now = START + timedelta(days=400)
@@ -167,6 +183,7 @@ def benchmark(embedder: object, data: dict, embedding_model: str = DEFAULT_EMBED
             context = store.retrieve_case_context(query, now=now)
             returned = _returned(context)
             vector = store._query_vector(query)
+            assert vector is not None
             for entity in envelope:
                 if not relevant[entity]:
                     continue
@@ -190,9 +207,16 @@ def benchmark(embedder: object, data: dict, embedding_model: str = DEFAULT_EMBED
         + ", ".join(f"{k} {v:.2f}" for k, v in _mean(excerpt_by_claim[False]).items())
     )
     _report("Raw cosine ranking over every item", raw)
-    print(f"\nRelevance floor (production value {MIN_SEMANTIC_RELEVANCE:.2f})")
+    print(
+        f"\nRelevance floor (production values: claims/sessions {MIN_SEMANTIC_RELEVANCE:.2f}, "
+        f"rounds {MIN_ROUND_RELEVANCE:.2f})"
+    )
     for entity, (related, unrelated) in pairs.items():
-        print(f"  {entity}: {len(related)} relevant pairs, {len(unrelated)} irrelevant pairs")
+        production_floor = MIN_ROUND_RELEVANCE if entity == "round" else MIN_SEMANTIC_RELEVANCE
+        print(
+            f"  {entity} (floor {production_floor:.2f}): {len(related)} relevant pairs, "
+            f"{len(unrelated)} irrelevant pairs"
+        )
         for floor in FLOORS:
             kept = np.mean(np.asarray(related) >= floor)
             through = np.mean(np.asarray(unrelated) >= floor)
@@ -201,7 +225,7 @@ def benchmark(embedder: object, data: dict, embedding_model: str = DEFAULT_EMBED
             )
 
 
-def multilingual(embedder: object, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> None:
+def multilingual(embedder: Embedder, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> None:
     cases = yaml.safe_load((CASES / "multilingual_semantic_memory.yaml").read_text())["cases"]
     first = 0
     above_floor = 0
@@ -224,7 +248,7 @@ def multilingual(embedder: object, embedding_model: str = DEFAULT_EMBEDDING_MODE
         score = next(
             (item.semantic_relevance for item in excerpts if item.message_id == memory_id), None
         )
-        above_floor += score is not None and score >= MIN_SEMANTIC_RELEVANCE
+        above_floor += score is not None and score >= MIN_ROUND_RELEVANCE
     print(
         f"\nMultilingual rounds ({len(cases)} cross-lingual cases): memory round first in "
         f"{first}, above the floor in {above_floor}"

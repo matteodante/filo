@@ -48,12 +48,11 @@ from filo.cli import (
     _permission_hygiene_report,
     _report_failure,
     _select_model,
-    _session_model_name,
     _setup,
     build_parser,
     main,
 )
-from filo.failures import FailureKind, SetupProblem, classify
+from filo.failures import FailureKind, SetupProblem, classify, session_model_name
 from filo.memory import InterventionState, MemoryKind, MemoryMode, MemoryStore, UserReport
 from filo.process_lock import exclusive_lock
 from filo.protocol import ProtocolPack
@@ -937,12 +936,15 @@ def test_ollama_conversation_preserves_custom_base_url_and_sets_default_when_uns
     assert main(["--data-dir", str(tmp_path), "chat", "--plain"]) == 0
     assert os.environ["OLLAMA_BASE_URL"] == "https://ollama.example.invalid/v1"
     assert isinstance(captured_models[-1], OllamaModel)
+    assert captured_models[-1].base_url == "https://ollama.example.invalid/v1/"
     assert captured_models[-1].settings["max_tokens"] == MAX_REQUEST_OUTPUT_TOKENS
 
-    # When unset, OLLAMA_BASE_URL defaults cleanly to loopback.
+    # When unset, OllamaModel uses the loopback default without mutating os.environ.
     monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     assert main(["--data-dir", str(tmp_path), "chat", "--plain"]) == 0
-    assert os.environ["OLLAMA_BASE_URL"] == "http://localhost:11434/v1"
+    assert "OLLAMA_BASE_URL" not in os.environ
+    assert isinstance(captured_models[-1], OllamaModel)
+    assert captured_models[-1].base_url == "http://localhost:11434/v1/"
 
 
 def test_context_override_cannot_exceed_saved_model_limit(
@@ -1904,7 +1906,7 @@ def test_session_model_name_preserves_provider_for_ollama_openrouter_and_local_o
     ollama_session = SimpleNamespace(
         model=ollama_model, locale="en-US", memory_mode=MemoryMode.STANDARD
     )
-    assert _session_model_name(ollama_session, store) == "ollama:qwen3:8b"  # type: ignore[arg-type]
+    assert session_model_name(ollama_session, state.default_model) == "ollama:qwen3:8b"
     ollama_notice = _report_failure(
         ModelHTTPError(status_code=401, model_name="qwen3:8b", body=None),
         ollama_session,  # type: ignore[arg-type]
@@ -1918,7 +1920,8 @@ def test_session_model_name_preserves_provider_for_ollama_openrouter_and_local_o
     or_model = _conversation_model(store, "openrouter:deepseek/deepseek-chat:free")
     or_session = SimpleNamespace(model=or_model, locale="en-US", memory_mode=MemoryMode.STANDARD)
     assert (
-        _session_model_name(or_session, store) == "openrouter:deepseek/deepseek-chat:free"  # type: ignore[arg-type]
+        session_model_name(or_session, state.default_model)
+        == "openrouter:deepseek/deepseek-chat:free"
     )
     or_notice = _report_failure(
         ModelHTTPError(status_code=401, model_name="deepseek/deepseek-chat:free", body=None),
@@ -1957,7 +1960,7 @@ def test_session_model_name_preserves_provider_for_ollama_openrouter_and_local_o
         locale="en-US",
         memory_mode=MemoryMode.STANDARD,
     )
-    assert _session_model_name(local_session, store) == "local:foo"  # type: ignore[arg-type]
+    assert session_model_name(local_session, state.default_model) == "local:foo"
     local_notice = _report_failure(
         ModelHTTPError(status_code=401, model_name="foo", body=None),
         local_session,  # type: ignore[arg-type]
@@ -1972,7 +1975,9 @@ def test_session_model_name_preserves_provider_for_ollama_openrouter_and_local_o
         locale="en-US",
         memory_mode=MemoryMode.STANDARD,
     )
-    assert _session_model_name(prefixed_session, store) == "anthropic:claude-sonnet-5-6"  # type: ignore[arg-type]
+    assert (
+        session_model_name(prefixed_session, state.default_model) == "anthropic:claude-sonnet-5-6"
+    )
 
 
 def test_ephemeral_mode_isolates_correct_forget_and_tui_store(

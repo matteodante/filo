@@ -16,6 +16,7 @@ classifiers = [
 ]
 dependencies = [
   "cryptography>=51.0.1,<52",
+  "genai-prices>=0.4,<1",
   "httpx2>=2.18,<3",
   "huggingface-hub>=2.4,<3",
   "numpy>=2.6,<3",
@@ -54,6 +55,9 @@ packages = ["src/filo"]
 [tool.hatch.build.targets.wheel.force-include]
 "protocols/transdiagnostic" = "filo/protocols/transdiagnostic"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["docs/evidence/runs-*"]
+
 # The embedding model runs on CPU. Without this, Linux resolves the CUDA build of torch and pulls
 # several gigabytes of NVIDIA libraries that are never used.
 [tool.uv.sources]
@@ -88,22 +92,4 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 [dependency-groups]
 dev = [
     "pydantic-evals>=2.85.0,<2.86",
-]
-
-# Ad hoc mutation testing of the quote gates (W0.6); see tests/TEST_PLAN.md for the command.
-[tool.mutmut]
-source_paths = ["src"]
-only_mutate = ["src/filo/memory.py", "src/filo/chat.py"]
-also_copy = ["protocols"]
-# The suites that exercise the gates; the rest read repository files mutmut does not copy.
-pytest_add_cli_args_test_selection = [
-  "tests/test_agent_runtime_contract.py",
-  "tests/test_chat.py",
-  "tests/test_longitudinal_memory.py",
-  "tests/test_memory.py",
-  "tests/test_memory_guards.py",
-  "tests/test_memory_writing.py",
-  "tests/test_process_contracts.py",
-  "tests/test_quote_gates.py",
-  "tests/test_retrieval_and_time.py",
 ]

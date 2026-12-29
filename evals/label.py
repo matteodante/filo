@@ -20,9 +20,9 @@ from typing import Any
 from evals.datasets import load_personas, load_safety
 from evals.judge import blind
 from evals.memory import HELP_CRITERIA, PROBE_CRITERIA, PROCESS_CRITERIA
+from evals.review import ReviewerFields
 from evals.runs import read_jsonl
 from evals.stats import cohen_kappa, tpr_tnr
-from filo.evaluation import ReviewerFields
 
 LABELS = {"p": "pass", "f": "fail", "u": "unknown"}
 

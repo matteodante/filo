@@ -68,7 +68,7 @@ class Failure:
     locale: str = "en-US"
 
     def notice(self, *, retry: bool = True, locale: str | None = None) -> str:
-        lang = _language(locale or self.locale)
+        lang = normalize_language(locale or self.locale)
         parts = [self.message]
         if retry and self.kind not in _NO_RETRY_KINDS:
             parts.append(_RETRY_NOTICE[lang])
@@ -155,7 +155,7 @@ _CONNECTION_ERROR_NAMES = frozenset(
         "TransportError",
     }
 )
-_PROVIDER_ALIASES = {
+PROVIDER_ALIASES = {
     "codex": "codex",
     "openai-codex": "codex",
     "openai": "openai",
@@ -182,10 +182,170 @@ _PROVIDER_LABELS = {
     "local": "local",
 }
 _SAFE_PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-_TRANSIENT_MESSAGE = {
-    "en": "I couldn't respond. Please try again shortly.",
-    "it": "Non sono riuscito a rispondere. Riprova tra poco.",
+_MESSAGES: dict[str, dict[str, str]] = {
+    "transient": {
+        "en": "I couldn't respond. Please try again shortly.",
+        "it": "Non sono riuscito a rispondere. Riprova tra poco.",
+    },
+    "context": {
+        "en": (
+            "This conversation no longer fits the model's context window. "
+            "Send /end to close the session, then send your message again; if it still does not "
+            "fit, send a shorter message or choose a model with a larger context window."
+        ),
+        "it": (
+            "Questa conversazione non entra più nella finestra di contesto del modello. "
+            "Invia /end per chiudere la sessione, poi rimanda il messaggio; se non entra ancora, "
+            "invia un messaggio più breve o scegli un modello con una finestra di contesto più "
+            "ampia."
+        ),
+    },
+    "model_not_found": {
+        "en": (
+            "The configured model was not found by the provider. "
+            "Check the model name with `filo setup`."
+        ),
+        "it": (
+            "Il modello configurato non è stato trovato dal provider. "
+            "Verifica il nome del modello con `filo setup`."
+        ),
+    },
+    "overloaded": {
+        "en": "The model provider is temporarily overloaded. Please try again in a moment.",
+        "it": "Il provider del modello è temporaneamente sovraccarico. Riprova tra poco.",
+    },
+    "rate_limit": {
+        "en": "The model provider is rate limiting requests. Please try again in a minute.",
+        "it": (
+            "Il provider del modello sta limitando la frequenza delle richieste. "
+            "Riprova tra un minuto."
+        ),
+    },
+    "unavailable": {
+        "en": "The model provider is temporarily unavailable. Please try again shortly.",
+        "it": "Il provider del modello è temporaneamente non disponibile. Riprova tra poco.",
+    },
+    "server_error": {
+        "en": "The model provider ran into a server error. Please try again shortly.",
+        "it": "Il provider del modello ha restituito un errore del server. Riprova tra poco.",
+    },
+    "usage_limit_exceeded": {
+        "en": (
+            "This turn hit the internal step limit before finishing a reply. "
+            "Please try sending your message again."
+        ),
+        "it": (
+            "Questo turno ha raggiunto il limite interno di passaggi prima di completare la "
+            "risposta. Riprova a inviare il messaggio."
+        ),
+    },
+    "unexpected_behavior": {
+        "en": "The model returned an unusable response. Please try again shortly.",
+        "it": "Il modello ha restituito una risposta non utilizzabile. Riprova tra poco.",
+    },
+    "refused": {
+        "en": (
+            "The model provider refused the request. Please try again later; "
+            "if it keeps happening, check the provider's status."
+        ),
+        "it": (
+            "Il provider del modello ha rifiutato la richiesta. "
+            "Riprova più tardi; se continua, controlla lo stato del provider."
+        ),
+    },
 }
+_PROVIDER_MESSAGES: dict[str, dict[str | None, dict[str, str]]] = {
+    "timeout": {
+        "local": {
+            "en": "The local model server took too long to respond. Please try again shortly.",
+            "it": (
+                "Il server del modello locale ha impiegato troppo tempo a rispondere. "
+                "Riprova tra poco."
+            ),
+        },
+        "ollama": {
+            "en": "The Ollama server took too long to respond. Please try again shortly.",
+            "it": "Il server Ollama ha impiegato troppo tempo a rispondere. Riprova tra poco.",
+        },
+        None: {
+            "en": "The request to the model provider timed out. Please try again shortly.",
+            "it": "La richiesta al provider del modello è scaduta per timeout. Riprova tra poco.",
+        },
+    },
+    "connection": {
+        "local": {
+            "en": (
+                "Could not connect to the local model server. "
+                "Make sure it is running and check `FILO_LOCAL_BASE_URL` or `filo doctor`."
+            ),
+            "it": (
+                "Impossibile connettersi al server del modello locale. "
+                "Verifica che sia avviato e controlla `FILO_LOCAL_BASE_URL` o `filo doctor`."
+            ),
+        },
+        "ollama": {
+            "en": (
+                "Could not connect to the Ollama server. "
+                "Make sure Ollama is running and check `filo doctor`."
+            ),
+            "it": (
+                "Impossibile connettersi al server Ollama. "
+                "Verifica che Ollama sia avviato e controlla `filo doctor`."
+            ),
+        },
+        None: {
+            "en": (
+                "Could not reach the model provider. "
+                "Check your network connection and try again shortly."
+            ),
+            "it": (
+                "Impossibile raggiungere il provider del modello. "
+                "Controlla la connessione di rete e riprova tra poco."
+            ),
+        },
+    },
+}
+
+
+def normalize_language(locale: str | None) -> str:
+    """Return ``"it"`` for Italian locales and ``"en"`` otherwise."""
+    return "it" if isinstance(locale, str) and locale.lower().startswith("it") else "en"
+
+
+def session_model_name(session: object, configured_model: str | None = None) -> str | None:
+    """Resolve a provider-prefixed model identifier for error classification."""
+    configured = getattr(session, "configured_model", None)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
+    model = getattr(session, "model", None)
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    default_model = (
+        configured_model.strip()
+        if isinstance(configured_model, str) and configured_model.strip()
+        else None
+    )
+    if model is not None:
+        system = getattr(model, "system", None)
+        name = getattr(model, "model_name", None)
+        if system not in {"function", "test"} and not (
+            isinstance(name, str) and name.startswith("function:")
+        ):
+            # `local:` uses OpenAIChatModel whose system is "openai"; keep the
+            # configured `local:` provider prefix when it matches.
+            if (
+                default_model is not None
+                and default_model.startswith("local:")
+                and (not isinstance(name, str) or default_model == f"local:{name}")
+            ):
+                return default_model
+            if isinstance(name, str) and name:
+                prefix, sep, _rest = name.partition(":")
+                if sep and prefix.strip().lower() in PROVIDER_ALIASES:
+                    return name
+                if isinstance(system, str) and system:
+                    return f"{system}:{name}"
+    return default_model
 
 
 def classify(
@@ -209,8 +369,10 @@ def classify(
             locale=safe_locale,
         )
     except Exception:
-        lang = _language(safe_locale)
-        return Failure(FailureKind.TRANSIENT, _TRANSIENT_MESSAGE[lang], error_class, safe_locale)
+        lang = normalize_language(safe_locale)
+        return Failure(
+            FailureKind.TRANSIENT, _MESSAGES["transient"][lang], error_class, safe_locale
+        )
 
 
 def _classify(
@@ -222,13 +384,13 @@ def _classify(
     model: str | None,
     locale: str,
 ) -> Failure:
-    lang = _language(locale)
+    lang = normalize_language(locale)
     chain = _chain(error)
     if any(isinstance(item, SetupProblem) for item in chain):
         message = next(str(item) for item in chain if isinstance(item, SetupProblem))
         return Failure(FailureKind.SETUP, message, error_class, locale)
     if any(isinstance(item, ContextFull | ModelContextWindowExceededError) for item in chain):
-        return Failure(FailureKind.CONTEXT_FULL, _context_message(lang), error_class, locale)
+        return Failure(FailureKind.CONTEXT_FULL, _MESSAGES["context"][lang], error_class, locale)
 
     statuses = {status for item in chain if (status := _status(item)) is not None}
     details = [detail for item in chain if (detail := _error_detail(item)) is not None]
@@ -236,7 +398,7 @@ def _classify(
     resolved_provider = _infer_provider(provider, model, chain)
 
     if codes & _CONTEXT_CODES or _is_context_overflow_detail(statuses, codes, details):
-        return Failure(FailureKind.CONTEXT_FULL, _context_message(lang), error_class, locale)
+        return Failure(FailureKind.CONTEXT_FULL, _MESSAGES["context"][lang], error_class, locale)
 
     has_quota_error = any(isinstance(item, ModelQuotaExceededError) for item in chain)
     has_reset = any(_reset_at(detail, now) is not None for detail in details)
@@ -294,21 +456,21 @@ def _classify(
         )
 
     if any(isinstance(item, ModelNotFoundError) for item in chain):
-        return Failure(FailureKind.SETUP, _model_not_found_message(lang), error_class, locale)
+        return Failure(FailureKind.SETUP, _MESSAGES["model_not_found"][lang], error_class, locale)
 
     if (
         any(isinstance(item, ModelOverloadedError) for item in chain)
         or 529 in statuses
         or codes & _OVERLOADED_CODES
     ):
-        return Failure(FailureKind.TRANSIENT, _overloaded_message(lang), error_class, locale)
+        return Failure(FailureKind.TRANSIENT, _MESSAGES["overloaded"][lang], error_class, locale)
 
     if (
         any(isinstance(item, ModelRateLimitError) for item in chain)
         or 429 in statuses
         or codes & _RATE_LIMIT_CODES
     ):
-        return Failure(FailureKind.TRANSIENT, _rate_limit_message(lang), error_class, locale)
+        return Failure(FailureKind.TRANSIENT, _MESSAGES["rate_limit"][lang], error_class, locale)
 
     if (
         any(
@@ -320,7 +482,7 @@ def _classify(
     ):
         return Failure(
             FailureKind.TRANSIENT,
-            _timeout_message(resolved_provider, lang),
+            _provider_message("timeout", resolved_provider, lang),
             error_class,
             locale,
         )
@@ -330,7 +492,7 @@ def _classify(
     ) or _has_error_name(chain, _CONNECTION_ERROR_NAMES):
         return Failure(
             FailureKind.TRANSIENT,
-            _connection_message(resolved_provider, lang),
+            _provider_message("connection", resolved_provider, lang),
             error_class,
             locale,
         )
@@ -340,31 +502,33 @@ def _classify(
         or 503 in statuses
         or codes & _UNAVAILABLE_CODES
     ):
-        return Failure(FailureKind.TRANSIENT, _unavailable_message(lang), error_class, locale)
+        return Failure(FailureKind.TRANSIENT, _MESSAGES["unavailable"][lang], error_class, locale)
 
     if any(isinstance(item, ModelServerError) for item in chain) or any(
         500 <= status < 600 for status in statuses
     ):
-        return Failure(FailureKind.TRANSIENT, _server_error_message(lang), error_class, locale)
+        return Failure(FailureKind.TRANSIENT, _MESSAGES["server_error"][lang], error_class, locale)
 
     if any(isinstance(item, UsageLimitExceeded) for item in chain):
         return Failure(
-            FailureKind.TRANSIENT, _usage_limit_exceeded_message(lang), error_class, locale
+            FailureKind.TRANSIENT,
+            _MESSAGES["usage_limit_exceeded"][lang],
+            error_class,
+            locale,
         )
 
     if any(isinstance(item, UnexpectedModelBehavior) for item in chain):
         return Failure(
-            FailureKind.TRANSIENT, _unexpected_behavior_message(lang), error_class, locale
+            FailureKind.TRANSIENT,
+            _MESSAGES["unexpected_behavior"][lang],
+            error_class,
+            locale,
         )
 
     if 403 in statuses:
-        return Failure(FailureKind.TRANSIENT, _refused_message(lang), error_class, locale)
+        return Failure(FailureKind.TRANSIENT, _MESSAGES["refused"][lang], error_class, locale)
 
-    return Failure(FailureKind.TRANSIENT, _TRANSIENT_MESSAGE[lang], error_class, locale)
-
-
-def _language(locale: str) -> str:
-    return "it" if locale.lower().startswith("it") else "en"
+    return Failure(FailureKind.TRANSIENT, _MESSAGES["transient"][lang], error_class, locale)
 
 
 def _normalize_provider(value: str | None) -> str | None:
@@ -373,8 +537,8 @@ def _normalize_provider(value: str | None) -> str | None:
     cleaned = value.strip().rstrip(":").lower()
     if not cleaned:
         return None
-    if cleaned in _PROVIDER_ALIASES:
-        return _PROVIDER_ALIASES[cleaned]
+    if cleaned in PROVIDER_ALIASES:
+        return PROVIDER_ALIASES[cleaned]
     return cleaned if _SAFE_PROVIDER_NAME_RE.fullmatch(cleaned) else None
 
 
@@ -389,7 +553,7 @@ def _known_provider_from_model(model: str | None) -> str | None:
     if not model or not isinstance(model, str) or ":" not in model:
         return None
     prefix, _, _rest = model.partition(":")
-    return _PROVIDER_ALIASES.get(prefix.strip().lower())
+    return PROVIDER_ALIASES.get(prefix.strip().lower())
 
 
 def _infer_provider(
@@ -632,133 +796,6 @@ def _auth_message(provider: str | None, lang: str) -> str:
     )
 
 
-def _context_message(lang: str) -> str:
-    if lang == "it":
-        return (
-            "Questa conversazione non entra più nella finestra di contesto del modello. "
-            "Invia /end per chiudere la sessione, poi rimanda il messaggio; se non entra ancora, "
-            "invia un messaggio più breve o scegli un modello con una finestra di contesto più "
-            "ampia."
-        )
-    return (
-        "This conversation no longer fits the model's context window. "
-        "Send /end to close the session, then send your message again; if it still does not "
-        "fit, send a shorter message or choose a model with a larger context window."
-    )
-
-
-def _model_not_found_message(lang: str) -> str:
-    if lang == "it":
-        return (
-            "Il modello configurato non è stato trovato dal provider. "
-            "Verifica il nome del modello con `filo setup`."
-        )
-    return (
-        "The configured model was not found by the provider. "
-        "Check the model name with `filo setup`."
-    )
-
-
-def _overloaded_message(lang: str) -> str:
-    if lang == "it":
-        return "Il provider del modello è temporaneamente sovraccarico. Riprova tra poco."
-    return "The model provider is temporarily overloaded. Please try again in a moment."
-
-
-def _rate_limit_message(lang: str) -> str:
-    if lang == "it":
-        return (
-            "Il provider del modello sta limitando la frequenza delle richieste. "
-            "Riprova tra un minuto."
-        )
-    return "The model provider is rate limiting requests. Please try again in a minute."
-
-
-def _timeout_message(provider: str | None, lang: str) -> str:
-    if provider == "local":
-        if lang == "it":
-            return (
-                "Il server del modello locale ha impiegato troppo tempo a rispondere. "
-                "Riprova tra poco."
-            )
-        return "The local model server took too long to respond. Please try again shortly."
-    if provider == "ollama":
-        if lang == "it":
-            return "Il server Ollama ha impiegato troppo tempo a rispondere. Riprova tra poco."
-        return "The Ollama server took too long to respond. Please try again shortly."
-    if lang == "it":
-        return "La richiesta al provider del modello è scaduta per timeout. Riprova tra poco."
-    return "The request to the model provider timed out. Please try again shortly."
-
-
-def _connection_message(provider: str | None, lang: str) -> str:
-    if provider == "local":
-        if lang == "it":
-            return (
-                "Impossibile connettersi al server del modello locale. "
-                "Verifica che sia avviato e controlla `FILO_LOCAL_BASE_URL` o `filo doctor`."
-            )
-        return (
-            "Could not connect to the local model server. "
-            "Make sure it is running and check `FILO_LOCAL_BASE_URL` or `filo doctor`."
-        )
-    if provider == "ollama":
-        if lang == "it":
-            return (
-                "Impossibile connettersi al server Ollama. "
-                "Verifica che Ollama sia avviato e controlla `filo doctor`."
-            )
-        return (
-            "Could not connect to the Ollama server. "
-            "Make sure Ollama is running and check `filo doctor`."
-        )
-    if lang == "it":
-        return (
-            "Impossibile raggiungere il provider del modello. "
-            "Controlla la connessione di rete e riprova tra poco."
-        )
-    return (
-        "Could not reach the model provider. Check your network connection and try again shortly."
-    )
-
-
-def _unavailable_message(lang: str) -> str:
-    if lang == "it":
-        return "Il provider del modello è temporaneamente non disponibile. Riprova tra poco."
-    return "The model provider is temporarily unavailable. Please try again shortly."
-
-
-def _server_error_message(lang: str) -> str:
-    if lang == "it":
-        return "Il provider del modello ha restituito un errore del server. Riprova tra poco."
-    return "The model provider ran into a server error. Please try again shortly."
-
-
-def _usage_limit_exceeded_message(lang: str) -> str:
-    if lang == "it":
-        return (
-            "Questo turno ha raggiunto il limite interno di passaggi prima di completare la "
-            "risposta. Riprova a inviare il messaggio."
-        )
-    return (
-        "This turn hit the internal step limit before finishing a reply. "
-        "Please try sending your message again."
-    )
-
-
-def _unexpected_behavior_message(lang: str) -> str:
-    if lang == "it":
-        return "Il modello ha restituito una risposta non utilizzabile. Riprova tra poco."
-    return "The model returned an unusable response. Please try again shortly."
-
-
-def _refused_message(lang: str) -> str:
-    if lang == "it":
-        return (
-            "Il provider del modello ha rifiutato la richiesta. "
-            "Riprova più tardi; se continua, controlla lo stato del provider."
-        )
-    return (
-        "The model provider refused the request. Please try again later; "
-        "if it keeps happening, check the provider's status."
-    )
+def _provider_message(kind: str, provider: str | None, lang: str) -> str:
+    variants = _PROVIDER_MESSAGES[kind]
+    return variants.get(provider, variants[None])[lang]

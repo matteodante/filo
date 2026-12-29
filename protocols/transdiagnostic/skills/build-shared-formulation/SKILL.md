@@ -28,5 +28,6 @@ style, hidden motives, personality, or diagnosis. Formulation links must resolve
 
 ## Following up
 
-Review a recorded hypothesis when new material bears on it, and record the person's verdict. After
-a long gap, treat the old reading as provisional and check what changed before extending it.
+Review a recorded hypothesis when new material bears on it, and record how well the person says it
+fits. After a long gap, treat the earlier reading as open to revision and check what changed before
+extending it.

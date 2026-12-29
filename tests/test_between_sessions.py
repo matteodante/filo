@@ -364,10 +364,9 @@ def test_wellbeing_checks_follow_the_memory_lifecycle(
     assert store.list_wellbeing_checks() == []
 
 
-def test_telegram_wellbeing_and_end_offer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_telegram_wellbeing_and_end_offer(tmp_path: Path) -> None:
     api = FakeBotApi(_update())
-    monkeypatch.setattr("filo.telegram.urlopen", api)
-    channel, store = _channel(tmp_path, [])
+    channel, store = _channel(tmp_path, [], transport=api)
 
     def send(update_id: int, text: str) -> str:
         update = _update()
@@ -478,8 +477,7 @@ def test_the_model_recap_carries_no_wellbeing_scores(tmp_path: Path) -> None:
 def test_a_redelivered_telegram_wellbeing_update_records_one_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("filo.telegram.urlopen", FakeBotApi(_update()))
-    channel, store = _channel(tmp_path, [])
+    channel, store = _channel(tmp_path, [], transport=FakeBotApi(_update()))
     update = _update()
     update["message"]["text"] = "/wellbeing 3 3 3 3 3"
     queue = store.queue_telegram_output

@@ -11,6 +11,7 @@ import pytest
 from pydantic_ai.exceptions import ModelAuthenticationError
 
 from filo.chat import ChatTurn, TurnStreamEvent, TurnStreamKind, crisis_resources
+from filo.failures import session_model_name
 from filo.memory import InterventionState, MemoryKind, MemoryMode, MemoryStore, UserReport
 from filo.telegram import (
     TOOL_TRACE_LIMIT,
@@ -1595,7 +1596,7 @@ def test_model_failures_preserve_ollama_tag_openrouter_variant_and_configured_lo
         store,
         42,  # type: ignore[arg-type]
     )
-    assert ollama_channel._model_name() == "ollama:qwen3:8b"
+    assert session_model_name(ollama_channel.session, state.default_model) == "ollama:qwen3:8b"
     ollama_channel.process_update(private_update(1, 42, "Hi"))
     assert "Ollama" in bot.messages[-1][1]
     assert "Qwen3" not in bot.messages[-1][1]
@@ -1609,7 +1610,10 @@ def test_model_failures_preserve_ollama_tag_openrouter_variant_and_configured_lo
         store,
         42,  # type: ignore[arg-type]
     )
-    assert openrouter_channel._model_name() == "openrouter:deepseek/deepseek-chat:free"
+    assert (
+        session_model_name(openrouter_channel.session, state.default_model)
+        == "openrouter:deepseek/deepseek-chat:free"
+    )
     openrouter_channel.process_update(private_update(2, 42, "Hi"))
     assert "OpenRouter API key" in bot.messages[-1][1]
     assert "ChatGPT" not in bot.messages[-1][1]
@@ -1625,7 +1629,7 @@ def test_model_failures_preserve_ollama_tag_openrouter_variant_and_configured_lo
         store,
         42,  # type: ignore[arg-type]
     )
-    assert local_override_channel._model_name() == "local:foo"
+    assert session_model_name(local_override_channel.session, state.default_model) == "local:foo"
     local_override_channel.process_update(private_update(3, 42, "Hi"))
     assert "FILO_LOCAL_BASE_URL" in bot.messages[-1][1]
 
@@ -1639,6 +1643,9 @@ def test_model_failures_preserve_ollama_tag_openrouter_variant_and_configured_lo
         store,
         42,  # type: ignore[arg-type]
     )
-    assert prefixed_channel._model_name() == "deepseek:deepseek-chat"
+    assert (
+        session_model_name(prefixed_channel.session, state.default_model)
+        == "deepseek:deepseek-chat"
+    )
     prefixed_channel.process_update(private_update(4, 42, "Hi"))
     assert "DeepSeek API key" in bot.messages[-1][1]

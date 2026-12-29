@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, datetime, timedelta
 
+from filo.failures import normalize_language
 from filo.memory import MemoryStore, WellbeingCheck
 
 OFFER_INTERVAL = timedelta(days=14)
@@ -122,10 +123,6 @@ _TEXT = {
 }
 
 
-def _language(locale: str) -> str:
-    return "it" if locale.lower().startswith("it") else "en"
-
-
 def parse_answers(argument: str) -> list[int] | None:
     """Five answers from 0 to 5, separated by spaces or commas or written as five digits."""
     parts = re.split(r"[\s,;]+", argument.strip())
@@ -137,7 +134,7 @@ def parse_answers(argument: str) -> list[int] | None:
 
 
 def trend_lines(checks: list[WellbeingCheck], locale: str) -> list[str]:
-    language = _language(locale)
+    language = normalize_language(locale)
     text = _TEXT[language]
     if not checks:
         return [text["none"]]
@@ -165,7 +162,7 @@ def trend_lines(checks: list[WellbeingCheck], locale: str) -> list[str]:
 
 
 def render_form(locale: str) -> str:
-    language = _language(locale)
+    language = normalize_language(locale)
     text = _TEXT[language]
     intro, items, scale = (
         (INTRO_IT, ITEMS_IT, SCALE_IT) if language == "it" else (INTRO_EN, ITEMS_EN, SCALE_EN)
@@ -191,7 +188,7 @@ def wellbeing_command(
     ``checks`` holds the records (the conversation store, in memory in ephemeral mode) and
     ``settings`` the opt-in (the configuration store).
     """
-    text = _TEXT[_language(locale)]
+    text = _TEXT[normalize_language(locale)]
     argument = (argument or "").strip().lower()
     if argument in {"on", "off"}:
         state = settings.load_app_state()
@@ -244,7 +241,7 @@ def wellbeing_offer(
     reminders on, and at most every two weeks counting from both the last offer and the last check.
     """
     now = now or datetime.now(UTC)
-    text = _TEXT[_language(locale)]
+    text = _TEXT[normalize_language(locale)]
     state = settings.load_app_state()
     if not state.wellbeing_invited:
         state.wellbeing_invited = True
