@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Literal, cast
 
 from pydantic_ai import CancellationToken
 from pydantic_ai.exceptions import RunCancelled
@@ -23,7 +23,8 @@ from textual.widgets import Collapsible, Footer, Header, Markdown, Static, TextA
 from textual.widgets._markdown import MarkdownStream
 
 from filo.chat import ChatSession, ChatTurn, TurnStreamEvent, TurnStreamKind
-from filo.memory import MemoryStore
+from filo.memory import MemoryMode, MemoryStore
+from filo.wellbeing import wellbeing_offer
 
 CommandHandler = Callable[[str, Callable[[str], None]], bool]
 
@@ -350,8 +351,8 @@ class FiloApp(App[None]):
         Binding("ctrl+q", "safe_quit", "Quit"),
         Binding("escape", "cancel_turn", "Cancel"),
         Binding("ctrl+y", "copy_last_reply", "Copy reply", priority=True),
-        Binding("pageup", "page_up", "Scroll up", show=False),
-        Binding("pagedown", "page_down", "Scroll down", show=False),
+        Binding("pageup", "page_up", "Scroll up", show=False, priority=True),
+        Binding("pagedown", "page_down", "Scroll down", show=False, priority=True),
     ]
 
     class Streamed(Message):
@@ -385,10 +386,13 @@ class FiloApp(App[None]):
         store: MemoryStore,
         command_handler: CommandHandler,
         report_failure: Callable[[Exception], str],
+        *,
+        settings_store: MemoryStore | None = None,
     ) -> None:
         super().__init__()
         self.session = session
         self.store = store
+        self._settings_store = settings_store or store
         self.command_handler = command_handler
         self.report_failure = report_failure
         self._reply: Markdown | None = None
@@ -396,12 +400,23 @@ class FiloApp(App[None]):
         self._streamed_reply_text: str = ""
         self._last_assistant_reply: str | None = None
         self._busy = False
+        self._running_kind: Literal["turn", "end", "command"] | None = None
         self._cancellation_token: CancellationToken | None = None
         self._turn_started_at: float | None = None
         self._active_tool_name: str | None = None
         self._status_timer: Timer | None = None
         self._consolidation_tasks: set[asyncio.Task[None]] = set()
         self._consolidation_in_flight: set[str] = set()
+        self._consolidation_tokens: dict[str, CancellationToken] = {}
+
+    def _conversation_store(self) -> MemoryStore:
+        memory = getattr(self.session, "memory", None)
+        return memory if memory is not None else self.store
+
+    @staticmethod
+    def _is_end_command(text: str) -> bool:
+        parts = text.split(maxsplit=1)
+        return bool(parts) and parts[0] == "/end"
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -413,9 +428,10 @@ class FiloApp(App[None]):
     async def on_mount(self) -> None:
         conversation = self.query_one("#conversation", VerticalScroll)
         conversation.anchor()
-        active = self.store.active_session()
+        active_store = self._conversation_store()
+        active = active_store.active_session()
         if active is not None:
-            history = self.store.session_messages(active.id, turn_limit=50)
+            history = active_store.session_messages(active.id, turn_limit=50)
             widgets = [
                 Markdown(
                     f"**Filo**\n\n{content}",
@@ -438,7 +454,11 @@ class FiloApp(App[None]):
 
     async def on_unmount(self) -> None:
         self._stop_status_timer()
+        if self._cancellation_token is not None:
+            self._cancellation_token.cancel()
         await self._stop_reply_stream()
+        for token in list(self._consolidation_tokens.values()):
+            token.cancel()
         tasks = list(self._consolidation_tasks)
         for task in tasks:
             task.cancel()
@@ -472,8 +492,20 @@ class FiloApp(App[None]):
                 return
             text = self.session.failed_text
         await self._mount_message("user", text, scroll=True)
+        is_slash = text.startswith("/")
+        is_async_end = self._is_end_command(text) and callable(
+            getattr(self.session, "end_async", None)
+        )
         self._busy = True
-        self._cancellation_token = CancellationToken()
+        if not is_slash:
+            self._running_kind = "turn"
+            self._cancellation_token = CancellationToken()
+        elif is_async_end:
+            self._running_kind = "end"
+            self._cancellation_token = CancellationToken()
+        else:
+            self._running_kind = "command"
+            self._cancellation_token = None
         self._turn_started_at = time.monotonic()
         self._active_tool_name = None
         self._reply = None
@@ -485,8 +517,13 @@ class FiloApp(App[None]):
         self.process_submission(text, self._cancellation_token)
 
     @work(exclusive=True, exit_on_error=False)
-    async def process_submission(self, text: str, token: CancellationToken) -> None:
+    async def process_submission(self, text: str, token: CancellationToken | None) -> None:
         try:
+            if self._is_end_command(text) and callable(getattr(self.session, "end_async", None)):
+                assert token is not None
+                await self._run_end_command(token)
+                self.post_message(self.Finished())
+                return
             if text.startswith("/"):
                 handled = await asyncio.to_thread(
                     self.command_handler, text, self._post_command_output
@@ -495,14 +532,40 @@ class FiloApp(App[None]):
                     self.post_message(self.CommandOutput("Unknown command. Use /help."))
                 self.post_message(self.Finished())
                 return
+            assert token is not None
             turn = await self._run_turn(text, token)
         except (RunCancelled, asyncio.CancelledError):
-            self.post_message(self.Finished(cancelled=True))
+            cancel_notice = (
+                "Session close cancelled." if self._is_end_command(text) else "Response cancelled."
+            )
+            self.post_message(self.Finished(notice=cancel_notice, cancelled=True))
             return
         except Exception as error:  # Provider SDKs expose different error types.
             self.post_message(self.Finished(error=error, notice=self.report_failure(error)))
             return
         self.post_message(self.Finished(turn=turn))
+
+    async def _run_end_command(self, token: CancellationToken) -> None:
+        end_async = getattr(self.session, "end_async", None)
+        assert callable(end_async)
+        params = inspect.signature(end_async).parameters
+        has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+        if "cancellation_token" in params or has_var_kw:
+            closed = await end_async(cancellation_token=token)
+        else:
+            closed = await end_async()
+        message = (
+            "No active session." if closed is None else "Session closed; transcript preserved."
+        )
+        self._post_command_output(message)
+        if getattr(self.session, "memory_mode", None) is MemoryMode.STANDARD:
+            offer = wellbeing_offer(
+                checks=self._conversation_store(),
+                settings=self._settings_store,
+                locale=getattr(self.session, "locale", "en-US") or "en-US",
+            )
+            if offer:
+                self._post_command_output(offer)
 
     async def _run_turn(self, text: str, token: CancellationToken) -> ChatTurn:
         respond_async = getattr(self.session, "respond_async", None)
@@ -567,10 +630,11 @@ class FiloApp(App[None]):
         else:
             self._active_tool_name = None
         self._refresh_running_status()
-        if self._reply is not None and not self._streamed_reply_text:
+        if self._reply is not None:
             await self._stop_reply_stream()
             await self._reply.remove()
             self._reply = None
+            self._streamed_reply_text = ""
         collapsible = Collapsible(
             Static(event.text, classes="tool-body", markup=False),
             title=title,
@@ -624,6 +688,7 @@ class FiloApp(App[None]):
         await self._stop_reply_stream()
         if not self._has_chat_widgets():
             self._busy = False
+            self._running_kind = None
             self._cancellation_token = None
             return
         completed_turn: ChatTurn | None = None
@@ -631,7 +696,7 @@ class FiloApp(App[None]):
             if self._reply is not None:
                 await self._reply.remove()
                 self._reply = None
-            await self._mount_static("Response cancelled.", "message notice")
+            await self._mount_static(message.notice or "Response cancelled.", "message notice")
         elif message.error is not None:
             if self._reply is not None:
                 await self._reply.remove()
@@ -654,6 +719,7 @@ class FiloApp(App[None]):
         self._reply = None
         self._streamed_reply_text = ""
         self._busy = False
+        self._running_kind = None
         self._cancellation_token = None
         self._turn_started_at = None
         self._active_tool_name = None
@@ -665,14 +731,24 @@ class FiloApp(App[None]):
 
     def _schedule_pending_consolidations(self) -> None:
         pending = getattr(self.session, "pending_consolidation_ids", ())
-        consolidate = getattr(self.session, "consolidate_session_by_id", None)
-        if not pending or not callable(consolidate):
+        consolidate_async = getattr(self.session, "consolidate_session_by_id_async", None)
+        consolidate_sync = getattr(self.session, "consolidate_session_by_id", None)
+        if not pending or (not callable(consolidate_async) and not callable(consolidate_sync)):
             return
         for session_id in list(pending):
             if session_id in self._consolidation_in_flight:
                 continue
             self._consolidation_in_flight.add(session_id)
-            task = asyncio.create_task(self._run_background_consolidation(consolidate, session_id))
+            token = CancellationToken()
+            self._consolidation_tokens[session_id] = token
+            task = asyncio.create_task(
+                self._run_background_consolidation(
+                    consolidate_async if callable(consolidate_async) else None,
+                    consolidate_sync if callable(consolidate_sync) else None,
+                    session_id,
+                    token,
+                )
+            )
             self._consolidation_tasks.add(task)
             task.add_done_callback(
                 lambda finished, sid=session_id: self._cleanup_consolidation(finished, sid)
@@ -681,12 +757,29 @@ class FiloApp(App[None]):
     def _cleanup_consolidation(self, task: asyncio.Task[None], session_id: str) -> None:
         self._consolidation_tasks.discard(task)
         self._consolidation_in_flight.discard(session_id)
+        self._consolidation_tokens.pop(session_id, None)
 
     async def _run_background_consolidation(
-        self, consolidate: Callable[[str], object], session_id: str
+        self,
+        consolidate_async: Callable[..., Any] | None,
+        consolidate_sync: Callable[[str], object] | None,
+        session_id: str,
+        token: CancellationToken,
     ) -> None:
         try:
-            await asyncio.to_thread(consolidate, session_id)
+            if consolidate_async is not None:
+                params = inspect.signature(consolidate_async).parameters
+                has_var_kw = any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+                )
+                if "cancellation_token" in params or has_var_kw:
+                    await consolidate_async(session_id, cancellation_token=token)
+                else:
+                    await consolidate_async(session_id)
+            elif consolidate_sync is not None:
+                await asyncio.to_thread(consolidate_sync, session_id)
+        except RunCancelled:
+            return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -729,6 +822,10 @@ class FiloApp(App[None]):
         elapsed = int(max(0.0, time.monotonic() - (self._turn_started_at or time.monotonic())))
         if self._cancellation_token is not None and self._cancellation_token.cancelled:
             label = f"Cancelling… · {elapsed}s"
+        elif self._running_kind == "command":
+            label = f"Running command… · {elapsed}s"
+        elif self._running_kind == "end":
+            label = f"Closing session… · {elapsed}s · Esc cancel"
         elif self._active_tool_name:
             label = f"Tool: {self._active_tool_name} · {elapsed}s · Esc cancel"
         else:
@@ -736,7 +833,7 @@ class FiloApp(App[None]):
         self.query_one("#status", Static).update(label)
 
     def _context_status(self, turn: ChatTurn | None = None) -> str:
-        active = self.store.active_session()
+        active = self._conversation_store().active_session()
         if active is None:
             parts = ["Ready", "no active session"]
         else:
@@ -774,10 +871,12 @@ class FiloApp(App[None]):
 
     def action_safe_quit(self) -> None:
         if self._busy:
-            self.notify(
-                "Wait for the current response to finish, or press Esc to cancel.",
-                severity="warning",
+            hint = (
+                "Wait for the current response to finish, or press Esc to cancel."
+                if self._cancellation_token is not None
+                else "Wait for the current command to finish."
             )
+            self.notify(hint, severity="warning")
             return
         self.exit()
 

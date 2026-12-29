@@ -10,7 +10,7 @@ from textual.containers import VerticalScroll
 from textual.widgets import Collapsible, Markdown, Static
 
 from filo.chat import ChatSession, ChatTurn, TurnStreamEvent, TurnStreamKind
-from filo.memory import MemoryStore
+from filo.memory import MemoryMode, MemoryStore
 from filo.protocol import ProtocolPack
 from filo.tui import SLASH_COMMANDS, ChatInput, FiloApp, FiloCommandProvider
 
@@ -487,5 +487,317 @@ def test_tui_renders_cleanly_on_narrow_60x24_terminal_without_clipping(tmp_path:
                 for widget in app.query(selector):
                     assert widget.region.right <= width, f"{selector} clipped: {widget.region}"
                     assert widget.region.width > 0
+
+    asyncio.run(scenario())
+
+
+def test_tui_ephemeral_session_does_not_load_persistent_history_or_status(tmp_path: Path) -> None:
+    disk_store = MemoryStore(tmp_path)
+    disk_session = disk_store.start_session()
+    disk_session.last_context_tokens = 12_345
+    disk_store.save_turn(disk_session, "Secret persistent user turn", "Secret persistent reply", [])
+
+    ephemeral_store = MemoryStore(ephemeral=True)
+    ephemeral_session = ChatSession(
+        FunctionModel(lambda _messages, _info: "Ephemeral answer."),
+        PACK,
+        ephemeral_store,
+        "en-US",
+        memory_mode=MemoryMode.EPHEMERAL,
+    )
+    # Even if persistent disk_store is passed as `store`, FiloApp reads from session.memory.
+    app = FiloApp(ephemeral_session, disk_store, lambda *_: False, lambda _error: "failed")
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            assert len(app.query(".user")) == 0
+            assert len(app.query(".assistant")) == 0
+            status = str(app.query_one("#status", Static).content)
+            assert "no active session" in status
+            assert "12345" not in status
+
+    asyncio.run(scenario())
+
+
+def test_tui_pageup_and_pagedown_scroll_conversation_while_input_is_focused(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    for index in range(25):
+        store.save_turn(
+            session,
+            f"Scroll history user message {index} filling the viewport height.",
+            f"Scroll history assistant reply {index} filling the viewport height.",
+            [],
+        )
+    app = FiloApp(FakeSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            conversation = app.query_one("#conversation", VerticalScroll)
+            composer = app.query_one("#input", ChatInput)
+            await pilot.click("#input")
+            await pilot.pause()
+            assert app.focused is composer
+            assert conversation.max_scroll_y > 0
+            bottom_y = conversation.scroll_y
+
+            await pilot.press("pageup")
+            await pilot.pause(0.1)
+            assert conversation.scroll_y < bottom_y
+            scrolled_up_y = conversation.scroll_y
+
+            await pilot.press("pagedown")
+            await pilot.pause(0.1)
+            assert conversation.scroll_y > scrolled_up_y
+
+    asyncio.run(scenario())
+
+
+def test_tui_pre_tool_streamed_text_is_removed_before_tool_collapsibles(tmp_path: Path) -> None:
+    class PreToolStreamSession:
+        context_window_tokens = 128_000
+        failed_text: str | None = None
+
+        async def respond_async(
+            self,
+            text: str,
+            *,
+            on_stream: Any = None,
+            cancellation_token: CancellationToken | None = None,
+        ) -> ChatTurn:
+            assert on_stream is not None
+            on_stream(TurnStreamEvent(TurnStreamKind.REPLY, "Let me check your records..."))
+            await asyncio.sleep(0.01)
+            on_stream(
+                TurnStreamEvent(
+                    TurnStreamKind.TOOL_INPUT,
+                    'TOOL INPUT · retrieve_case_context\n{"query": "work"}',
+                )
+            )
+            await asyncio.sleep(0.01)
+            on_stream(
+                TurnStreamEvent(
+                    TurnStreamKind.TOOL_OUTPUT,
+                    'TOOL OUTPUT · retrieve_case_context · success\n{"claims": 1}',
+                )
+            )
+            await asyncio.sleep(0.01)
+            on_stream(TurnStreamEvent(TurnStreamKind.REPLY, "Final answer after tool."))
+            return ChatTurn("Final answer after tool.")
+
+    store = MemoryStore(tmp_path)
+    app = FiloApp(PreToolStreamSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.click("#input")
+            await pilot.press(*"Check my notes", "enter")
+            await _wait_until_ready(app, pilot)
+
+            conversation = app.query_one("#conversation", VerticalScroll)
+            classes = [
+                "user"
+                if child.has_class("user")
+                else "tool"
+                if child.has_class("tool")
+                else "assistant"
+                if child.has_class("assistant")
+                else "other"
+                for child in conversation.children
+            ]
+            assert classes == ["user", "tool", "tool", "assistant"]
+            reply = app.query(".assistant").last(Markdown).source
+            assert reply == "**Filo**\n\nFinal answer after tool."
+            assert "Let me check your records" not in reply
+
+    asyncio.run(scenario())
+
+
+def test_tui_runs_async_consolidation_on_event_loop_and_cancels_cleanly_on_unmount(
+    tmp_path: Path,
+) -> None:
+    recorded_loops: list[asyncio.AbstractEventLoop] = []
+    recorded_tokens: list[CancellationToken] = []
+    started = asyncio.Event()
+    cancelled_in_worker = asyncio.Event()
+
+    class AsyncDeferredSession:
+        context_window_tokens = 128_000
+        failed_text: str | None = None
+
+        def __init__(self) -> None:
+            self._pending = ["sess-async-1"]
+
+        @property
+        def pending_consolidation_ids(self) -> tuple[str, ...]:
+            return tuple(self._pending)
+
+        def consolidate_session_by_id(self, _session_id: str) -> None:
+            raise AssertionError("sync consolidate_session_by_id must not be called")
+
+        async def consolidate_session_by_id_async(
+            self,
+            session_id: str,
+            *,
+            cancellation_token: CancellationToken | None = None,
+        ) -> bool:
+            recorded_loops.append(asyncio.get_running_loop())
+            assert cancellation_token is not None
+            recorded_tokens.append(cancellation_token)
+            if session_id in self._pending:
+                self._pending.remove(session_id)
+            started.set()
+            try:
+                for _ in range(500):
+                    if cancellation_token.cancelled:
+                        cancelled_in_worker.set()
+                        raise RunCancelled("cancelled on unmount")
+                    await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                cancelled_in_worker.set()
+                raise
+            return True
+
+        async def respond_async(
+            self,
+            text: str,
+            *,
+            on_stream: Any = None,
+            cancellation_token: CancellationToken | None = None,
+        ) -> ChatTurn:
+            return ChatTurn("Replied cleanly.")
+
+    store = MemoryStore(tmp_path)
+    app = FiloApp(AsyncDeferredSession(), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        async with app.run_test() as pilot:
+            await pilot.click("#input")
+            await pilot.press(*"Trigger rollover", "enter")
+            await _wait_until_ready(app, pilot)
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            assert recorded_loops == [loop]
+            assert len(recorded_tokens) == 1
+            assert not recorded_tokens[0].cancelled
+        # Exiting run_test calls on_unmount: token must be cancelled and exit promptly.
+        assert recorded_tokens[0].cancelled
+        assert cancelled_in_worker.is_set()
+        assert app._consolidation_tasks == set()
+        assert app._consolidation_tokens == {}
+
+    asyncio.run(scenario())
+
+
+def test_tui_end_runs_on_event_loop_and_escape_cancels_it(tmp_path: Path) -> None:
+    end_loops: list[asyncio.AbstractEventLoop] = []
+    end_started = asyncio.Event()
+    observed_tokens: list[CancellationToken] = []
+    block_end = True
+    closed_count = 0
+
+    class AsyncEndSession:
+        context_window_tokens = 128_000
+        failed_text: str | None = None
+        locale = "en-US"
+        memory_mode = MemoryMode.EPHEMERAL
+
+        def __init__(self, memory: MemoryStore) -> None:
+            self.memory = memory
+
+        async def end_async(self, *, cancellation_token: CancellationToken | None = None) -> object:
+            nonlocal closed_count
+            end_loops.append(asyncio.get_running_loop())
+            assert cancellation_token is not None
+            observed_tokens.append(cancellation_token)
+            if block_end:
+                end_started.set()
+                for _ in range(200):
+                    if cancellation_token.cancelled:
+                        raise RunCancelled("cancelled /end")
+                    await asyncio.sleep(0.01)
+            closed_count += 1
+            return object()
+
+    store = MemoryStore(tmp_path)
+    session = AsyncEndSession(MemoryStore(ephemeral=True))
+    app = FiloApp(
+        session,  # type: ignore[arg-type]
+        store,
+        lambda *_: (_ for _ in ()).throw(AssertionError("sync command_handler must not run /end")),
+        lambda _error: "failed",
+    )
+
+    async def scenario() -> None:
+        nonlocal block_end
+        loop = asyncio.get_running_loop()
+        async with app.run_test() as pilot:
+            # First /end is cancelled via Esc.
+            await pilot.click("#input")
+            await pilot.press(*"/end", "enter")
+            await asyncio.wait_for(end_started.wait(), timeout=2.0)
+            await pilot.pause(0.02)
+            assert "Closing session" in str(app.query_one("#status", Static).content)
+
+            await pilot.press("escape")
+            await _wait_until_ready(app, pilot)
+            assert end_loops == [loop]
+            assert observed_tokens[0].cancelled
+            assert closed_count == 0
+            assert app.query(".notice").last(Static).content == "Session close cancelled."
+
+            # Second /end completes cleanly on Textual's event loop.
+            block_end = False
+            await pilot.press(*"/end", "enter")
+            await _wait_until_ready(app, pilot)
+            assert end_loops == [loop, loop]
+            assert closed_count == 1
+            assert (
+                app.query(".notice").last(Static).content == "Session closed; transcript preserved."
+            )
+
+    asyncio.run(scenario())
+
+
+def test_tui_escape_does_not_show_cancelling_during_non_cancellable_slash_command(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    cmd_started = threading.Event()
+    release_cmd = threading.Event()
+
+    def slow_local_command(command: str, output: Any) -> bool:
+        cmd_started.set()
+        release_cmd.wait(timeout=2.0)
+        output(f"Completed {command}")
+        return True
+
+    store = MemoryStore(tmp_path)
+    app = FiloApp(FakeSession(), store, slow_local_command, lambda _error: "failed")  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.click("#input")
+            await pilot.press(*"/case", "enter")
+            assert await asyncio.to_thread(cmd_started.wait, 2.0)
+            await pilot.pause(0.02)
+
+            before_esc = str(app.query_one("#status", Static).content)
+            assert "Running command" in before_esc
+            assert "Esc cancel" not in before_esc
+
+            await pilot.press("escape")
+            await pilot.pause(0.02)
+            after_esc = str(app.query_one("#status", Static).content)
+            assert "Cancelling" not in after_esc
+
+            release_cmd.set()
+            await _wait_until_ready(app, pilot)
+            assert app.query(".notice").last(Static).content == "Completed /case"
 
     asyncio.run(scenario())

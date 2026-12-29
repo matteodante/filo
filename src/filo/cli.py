@@ -10,8 +10,8 @@ import secrets
 import stat
 import sys
 import threading
-from collections.abc import Callable, Sequence
-from contextlib import suppress
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -25,7 +25,7 @@ import httpx2
 import questionary
 from huggingface_hub import HfApi, scan_cache_dir, snapshot_download
 from huggingface_hub.errors import CacheNotFound
-from pydantic_ai import Embedder
+from pydantic_ai import Embedder, RunContext
 from pydantic_ai.embeddings import (
     EmbeddingModel,
     EmbeddingResult,
@@ -33,7 +33,14 @@ from pydantic_ai.embeddings import (
     infer_embedding_model,
 )
 from pydantic_ai.embeddings.result import EmbedInputType
-from pydantic_ai.models import Model, lookup_context_window
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.models import (
+    Model,
+    ModelRequestParameters,
+    StreamedResponse,
+    lookup_context_window,
+)
 from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
 from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
 from pydantic_ai.models.ollama import OllamaModel
@@ -50,12 +57,12 @@ from pydantic_ai.providers.google import GoogleProvider
 from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.providers.openrouter import OpenRouterProvider
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, merge_model_settings
 from rich.console import Console
 from rich.live import Live
 
 from filo import telegram_service
-from filo._fs import atomic_write_text
+from filo._fs import atomic_write_text, is_owner_only, restrict_owner_only
 from filo.auth import (
     AuthError,
     codex_model,
@@ -73,7 +80,7 @@ from filo.chat import (
     TurnStreamKind,
     crisis_resources,
 )
-from filo.failures import SetupProblem, classify
+from filo.failures import _PROVIDER_ALIASES, SetupProblem, classify
 from filo.memory import (
     ClaimCorrection,
     ClaimFit,
@@ -182,6 +189,11 @@ def build_parser() -> argparse.ArgumentParser:
     telegram.add_argument("--allowed-user-id", type=int)
     telegram.add_argument("--context-window-tokens", type=_context_window_tokens)
     telegram.add_argument("--memory-mode", type=_memory_mode_arg, choices=tuple(MemoryMode))
+    telegram.add_argument(
+        telegram_service.BACKGROUND_LOG_FLAG,
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
 
     service = commands.add_parser(
         "telegram-service",
@@ -265,15 +277,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    try:
-        return _main(argv)
-    except MemoryStoreError as error:
-        print(f"Memory error: {error}")
-        return 2
-
-
-def _main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    use_background_log = args.command == "telegram" and bool(getattr(args, "background_log", False))
+    with _background_log_context(args.data_dir) if use_background_log else nullcontext():
+        try:
+            return _main(args)
+        except MemoryStoreError as error:
+            print(f"Memory error: {error}")
+            return 2
+
+
+def _main(args: argparse.Namespace) -> int:
     try:
         pack = ProtocolPack.load(args.protocol)
     except ProtocolError as error:
@@ -365,6 +379,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 )
         if model.startswith(LOCAL_PREFIX):
             print(f"Local server: {_local_endpoint_report()}")
+        elif model.startswith(OLLAMA_PREFIX):
+            print(f"Ollama server: {_ollama_endpoint_report()}")
         failure = store.last_failure() if store else None
         print(
             "Last failed turn: "
@@ -432,7 +448,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     if args.command == "export":
         content = json.dumps(store.export(), ensure_ascii=False, separators=(",", ":"))
         if args.output:
-            atomic_write_text(args.output, content + "\n", encoding="utf-8")
+            _write_export_output(args.output, content + "\n")
             print(f"Exported to {args.output}")
         else:
             print(content)
@@ -488,7 +504,7 @@ def _conversation(args: argparse.Namespace, store: MemoryStore, pack: ProtocolPa
     except AuthError as error:
         print(f"Authentication error: {error}")
         return 2
-    except ValueError as error:
+    except (ValueError, UserError) as error:
         print(f"Configuration error: {error}")
         return 2
     model_context_window = (
@@ -522,6 +538,7 @@ def _conversation(args: argparse.Namespace, store: MemoryStore, pack: ProtocolPa
             memory_mode=memory_mode,
             deletion_epoch=store.telegram_output_epoch,
             defer_consolidation=use_tui,
+            configured_model=selected_model,
         )
     except ValueError as error:
         print(f"Context configuration error: {error}")
@@ -529,19 +546,20 @@ def _conversation(args: argparse.Namespace, store: MemoryStore, pack: ProtocolPa
     if args.command == "chat":
         if not use_tui:
             return _chat(session, store)
-        return _chat_tui(session, store)
+        return _chat_tui(session, store, conversation_store)
     token_payload = store.load_secret(TELEGRAM_SECRET)
     allowed_user_id = args.allowed_user_id or state.telegram_allowed_user_id
     assert token_payload and allowed_user_id  # checked before the poller lock
     token = token_payload.decode()
     try:
-        TelegramChannel(
-            TelegramBot(token),
-            session,
-            conversation_store,
-            allowed_user_id,
-            configuration_store=store,
-        ).run()
+        with TelegramBot(token) as bot:
+            TelegramChannel(
+                bot,
+                session,
+                conversation_store,
+                allowed_user_id,
+                configuration_store=store,
+            ).run()
     except TelegramError as error:
         print(f"Telegram startup error: {error}")
         return 2
@@ -790,15 +808,82 @@ def _select_model() -> str:
         )
     )
     if selected == OLLAMA_PREFIX:
-        model_name = _ask(
+        raw_model_name = _ask(
             questionary.text(
                 "Ollama model name",
                 instruction="For example: qwen3:8b or llama3.3",
-                validate=lambda value: bool(value.strip()),
+                validate=lambda value: bool(_strip_ollama_prefix(value)),
             )
-        ).strip()
-        return f"{OLLAMA_PREFIX}{model_name}"
+        )
+        return f"{OLLAMA_PREFIX}{_strip_ollama_prefix(raw_model_name)}"
     return selected
+
+
+def _strip_ollama_prefix(value: str) -> str:
+    cleaned = value.strip()
+    while cleaned.lower().startswith(OLLAMA_PREFIX):
+        cleaned = cleaned[len(OLLAMA_PREFIX) :].strip()
+    return cleaned
+
+
+def _write_export_output(path: Path, text: str) -> None:
+    """Write export JSON atomically for regular files, or directly for non-regular targets."""
+    try:
+        file_stat = path.stat()
+    except FileNotFoundError:
+        file_stat = None
+    if file_stat is not None and not stat.S_ISREG(file_stat.st_mode):
+        with path.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+        return
+    atomic_write_text(path, text, encoding="utf-8")
+
+
+def _load_background_env(data_dir: Path) -> None:
+    """Load non-secret service environment defaults saved alongside Windows Task Scheduler."""
+    env_path = data_dir / telegram_service.WINDOWS_ENV_FILE
+    if not env_path.is_file():
+        return
+    try:
+        payload = json.loads(env_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    for key, value in payload.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        if not value or any(character in f"{key}{value}" for character in "\0\r\n"):
+            continue
+        if not telegram_service._ENV_NAME_RE.fullmatch(key):
+            continue
+        if telegram_service._is_secret_env_name(key):
+            continue
+        if telegram_service._has_url_credentials_or_query(value):
+            continue
+        os.environ.setdefault(key, value)
+
+
+@contextmanager
+def _background_log_context(data_dir: Path) -> Generator[None, None, None]:
+    """Load Windows background-service env and redirect stdio to an owner-only log file."""
+    _load_background_env(data_dir)
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    restrict_owner_only(data_dir, is_dir=True)
+    log_path = data_dir / telegram_service.LOG_FILE_NAME
+    with log_path.open("a", encoding="utf-8", buffering=1) as log_handle:
+        restrict_owner_only(log_path)
+        previous_stdout = sys.stdout
+        previous_stderr = sys.stderr
+        sys.stdout = log_handle
+        sys.stderr = log_handle
+        try:
+            yield
+        finally:
+            with suppress(OSError):
+                log_handle.flush()
+            sys.stdout = previous_stdout
+            sys.stderr = previous_stderr
 
 
 def _prompt_provider_secret(
@@ -839,6 +924,88 @@ def _provider_secret_config(model: str) -> tuple[str, str, str] | None:
     )
 
 
+def _missing_provider_key_message(model: str) -> str:
+    config = _provider_secret_config(model)
+    if config is None:
+        return (
+            "The configured model provider API key is missing. "
+            "Run `filo setup` on the computer that runs Filo."
+        )
+    _, env_name, label = config
+    return f"{label} is missing. Run `filo setup` or set {env_name} on the computer that runs Filo."
+
+
+class _DeferredProviderModel(Model):
+    """Tier-2 API-key model deferred for background listeners until a key is configured.
+
+    Avoids crash-looping under launchd/systemd/Task Scheduler when an API key is missing,
+    reporting a clear ``SetupProblem`` per turn and recovering automatically once configured.
+    """
+
+    def __init__(self, store: MemoryStore, model_spec: str) -> None:
+        super().__init__()
+        self._store = store
+        self._model_spec = model_spec
+        self._message = _missing_provider_key_message(model_spec)
+        prefix, _, name = model_spec.partition(":")
+        self._system = prefix
+        self._model_name = name
+        self._resolved: Model | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def system(self) -> str:
+        return self._system
+
+    def _resolve(self) -> Model:
+        with self._lock:
+            if self._resolved is None:
+                try:
+                    resolved = _conversation_model(self._store, self._model_spec, check_login=True)
+                except (UserError, ValueError) as error:
+                    raise SetupProblem(self._message) from error
+                if not isinstance(resolved, Model):
+                    raise SetupProblem(self._message)
+                self._resolved = resolved
+            return self._resolved
+
+    def prepare_request(
+        self,
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> tuple[ModelSettings | None, ModelRequestParameters]:
+        resolved = self._resolve()
+        merged = merge_model_settings(resolved.settings, model_settings)
+        return resolved.prepare_request(merged, model_request_parameters)
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        resolved = self._resolve()
+        return await resolved.request(messages, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse, None]:
+        resolved = self._resolve()
+        async with resolved.request_stream(
+            messages, model_settings, model_request_parameters, run_context=run_context
+        ) as stream:
+            yield stream
+
+
 def _conversation_model(store: MemoryStore, model: str, *, check_login: bool = True) -> str | Model:
     if model.startswith("codex:"):
         return codex_model(store, model.removeprefix("codex:"), check_login=check_login)
@@ -853,49 +1020,83 @@ def _conversation_model(store: MemoryStore, model: str, *, check_login: bool = T
             settings=ModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
         )
     api_key = _load_provider_secret(store, model)
-    if model.startswith("openai:"):
-        model_name = model.removeprefix("openai:")
-        return OpenAIResponsesModel(
-            model_name,
-            provider=OpenAIProvider(api_key=api_key),
-            settings=OpenAIResponsesModelSettings(
-                openai_store=False,
-                max_tokens=MAX_REQUEST_OUTPUT_TOKENS,
-            ),
-        )
-    if model.startswith("anthropic:"):
-        # PydanticAI otherwise asks for the model's whole maximum output, beyond the
-        # context window's output reserve.
-        return AnthropicModel(
-            model.removeprefix("anthropic:"),
-            provider=AnthropicProvider(api_key=api_key),
-            settings=AnthropicModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
-        )
-    if model.startswith("google:"):
-        return GoogleModel(
-            model.removeprefix("google:"),
-            provider=GoogleProvider(api_key=api_key),
-            settings=GoogleModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
-        )
-    if model.startswith("openrouter:"):
-        return OpenRouterModel(
-            model.removeprefix("openrouter:"),
-            provider=OpenRouterProvider(api_key=api_key),
-            settings=OpenRouterModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
-        )
-    if model.startswith("deepseek:"):
-        return OpenAIChatModel(
-            model.removeprefix("deepseek:"),
-            provider=DeepSeekProvider(api_key=api_key),
-            settings=OpenAIChatModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
-        )
+    try:
+        if model.startswith("openai:"):
+            model_name = model.removeprefix("openai:")
+            return OpenAIResponsesModel(
+                model_name,
+                provider=OpenAIProvider(api_key=api_key),
+                settings=OpenAIResponsesModelSettings(
+                    openai_store=False,
+                    max_tokens=MAX_REQUEST_OUTPUT_TOKENS,
+                ),
+            )
+        if model.startswith("anthropic:"):
+            # PydanticAI otherwise asks for the model's whole maximum output, beyond the
+            # context window's output reserve.
+            return AnthropicModel(
+                model.removeprefix("anthropic:"),
+                provider=AnthropicProvider(api_key=api_key),
+                settings=AnthropicModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+            )
+        if model.startswith("google:"):
+            return GoogleModel(
+                model.removeprefix("google:"),
+                provider=GoogleProvider(api_key=api_key),
+                settings=GoogleModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+            )
+        if model.startswith("openrouter:"):
+            return OpenRouterModel(
+                model.removeprefix("openrouter:"),
+                provider=OpenRouterProvider(api_key=api_key),
+                settings=OpenRouterModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+            )
+        if model.startswith("deepseek:"):
+            return OpenAIChatModel(
+                model.removeprefix("deepseek:"),
+                provider=DeepSeekProvider(api_key=api_key),
+                settings=OpenAIChatModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+            )
+    except UserError:
+        if check_login:
+            raise
+        return _DeferredProviderModel(store, model)
     return model
 
 
+def _sanitize_url_for_display(url: str) -> str:
+    """Strip embedded URL credentials before displaying a URL in diagnostics or errors."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return re.sub(r"://[^/\s]*@", "://[REDACTED]@", url)
+    if parsed.username is None and parsed.password is None and "@" not in parsed.netloc:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = f":{parsed.port}" if parsed.port is not None else ""
+    except ValueError:
+        port = ""
+    return parsed._replace(netloc=f"{host}{port}").geturl()
+
+
 def _validated_http_url(url: str, *, env_name: str) -> str:
-    parsed = urlsplit(url)
+    safe_url = _sanitize_url_for_display(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as error:
+        raise ValueError(
+            f"{env_name} must use http:// or https:// with a host (got {safe_url!r})."
+        ) from error
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
-        raise ValueError(f"{env_name} must use http:// or https:// with a host (got {url!r}).")
+        raise ValueError(f"{env_name} must use http:// or https:// with a host (got {safe_url!r}).")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(
+            f"{env_name} must not include embedded URL credentials (got {safe_url!r}); "
+            "pass credentials through an API key environment variable instead."
+        )
     return url
 
 
@@ -913,7 +1114,7 @@ def _is_loopback_host(hostname: str | None) -> bool:
     if not hostname:
         return False
     host = hostname.strip().lower().rstrip(".")
-    if host == "localhost" or host.endswith(".localhost"):
+    if host == "localhost":
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
@@ -940,11 +1141,6 @@ def _endpoint_root(base_url: str) -> str:
     if path.endswith("/v1"):
         path = path[:-3]
     return f"{parsed.scheme}://{parsed.netloc}{path}"
-
-
-def _url_origin(base_url: str) -> str:
-    parsed = urlsplit(base_url)
-    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def _http_client(
@@ -998,14 +1194,33 @@ def _permission_hygiene_report(data_dir: Path, *, platform: str = sys.platform) 
         if not path.exists():
             checks.append(f"{filename} missing")
             continue
+        owner_only = is_owner_only(path)
         if platform == "win32":
-            checks.append(f"{filename} ok (Windows NTFS owner-only)")
-        else:
-            mode = stat.S_IMODE(path.stat().st_mode)
-            if mode & 0o077 == 0:
-                checks.append(f"{filename} ok ({mode:04o})")
+            if owner_only is True:
+                checks.append(f"{filename} ok (Windows NTFS owner-only)")
+            elif owner_only is False:
+                checks.append(
+                    f"{filename} too broad "
+                    "(Windows ACL allows other principals or inherits permissions)"
+                )
             else:
-                checks.append(f"{filename} too broad ({mode:04o}; expected 0600)")
+                checks.append(
+                    f"{filename} unable to verify "
+                    "(Windows ACL check failed or unsupported filesystem)"
+                )
+        else:
+            try:
+                mode: int | None = stat.S_IMODE(path.stat().st_mode)
+            except OSError:
+                mode = None
+            if owner_only is True:
+                detail = f"{mode:04o}" if mode is not None else "owner-only"
+                checks.append(f"{filename} ok ({detail})")
+            elif owner_only is False:
+                detail = f"{mode:04o}; expected 0600" if mode is not None else "expected 0600"
+                checks.append(f"{filename} too broad ({detail})")
+            else:
+                checks.append(f"{filename} unable to verify")
     return ", ".join(checks)
 
 
@@ -1062,6 +1277,7 @@ def _local_endpoint_report() -> str:
         base = _local_base_url()
     except ValueError as error:
         return f"invalid URL — {error}"
+    display_base = _sanitize_url_for_display(base)
     raw_api_key = os.getenv(LOCAL_API_KEY_ENV, "").strip()
     _warn_cleartext_local_key(base, raw_api_key)
     headers = {"Authorization": f"Bearer {raw_api_key}"} if raw_api_key else None
@@ -1069,14 +1285,36 @@ def _local_endpoint_report() -> str:
         with _http_client(headers=headers) as client:
             response = client.get(f"{base.rstrip('/')}/models")
             response.raise_for_status()
-            return f"{base} reachable"
+            return f"{display_base} reachable"
     except (httpx2.HTTPError, OSError) as error:
         if _error_errno(error) == errno.EHOSTUNREACH:
             return (
-                f"{base} unreachable — no route to host. A background service may "
+                f"{display_base} unreachable — no route to host. A background service may "
                 "lack macOS local network permission; see AGENTS.md."
             )
-        return f"{base} unreachable — {type(error).__name__}"
+        return f"{display_base} unreachable — {type(error).__name__}"
+
+
+def _ollama_endpoint_report() -> str:
+    """Describe whether the configured `ollama:` server answers."""
+    try:
+        base = _ollama_base_url()
+    except ValueError as error:
+        return f"invalid URL — {error}"
+    display_base = _sanitize_url_for_display(base)
+    root = _endpoint_root(base)
+    try:
+        with _http_client() as client:
+            response = client.get(f"{root}/api/tags")
+            response.raise_for_status()
+            return f"{display_base} reachable"
+    except (httpx2.HTTPError, OSError) as error:
+        if _error_errno(error) == errno.EHOSTUNREACH:
+            return (
+                f"{display_base} unreachable — no route to host. A background service may "
+                "lack macOS local network permission; see AGENTS.md."
+            )
+        return f"{display_base} unreachable — {type(error).__name__}"
 
 
 def _local_model_names() -> list[str]:
@@ -1167,10 +1405,10 @@ def _ollama_context_window(model: str) -> int | None:
         base_url = _ollama_base_url()
     except ValueError:
         return None
-    origin = _url_origin(base_url)
+    root = _endpoint_root(base_url)
     with _http_client() as client:
         try:
-            ps_response = client.get(f"{origin}/api/ps")
+            ps_response = client.get(f"{root}/api/ps")
             ps_response.raise_for_status()
             ps_payload = ps_response.json()
         except (httpx2.HTTPError, OSError, ValueError, TypeError):
@@ -1186,7 +1424,7 @@ def _ollama_context_window(model: str) -> int | None:
                     if length is not None:
                         return length
         try:
-            show_response = client.post(f"{origin}/api/show", json={"model": model})
+            show_response = client.post(f"{root}/api/show", json={"model": model})
             show_response.raise_for_status()
             show_payload = show_response.json()
         except (httpx2.HTTPError, OSError, ValueError, TypeError):
@@ -1289,47 +1527,51 @@ def _openrouter_context_window(model: str) -> int | None:
 
 
 def _pair_telegram_user(token: str) -> tuple[int, int]:
-    bot = TelegramBot(token)
-    identity = bot.get_me()
-    username = identity.get("username")
-    if not isinstance(username, str) or not username:
-        raise TelegramError("Telegram returned a bot without a username.")
-    bot.delete_webhook()
-    pending = bot.get_updates(-1, timeout=0)
-    offset = (
-        max(
-            (update["update_id"] for update in pending if isinstance(update.get("update_id"), int)),
-            default=-1,
+    with TelegramBot(token) as bot:
+        identity = bot.get_me()
+        username = identity.get("username")
+        if not isinstance(username, str) or not username:
+            raise TelegramError("Telegram returned a bot without a username.")
+        bot.delete_webhook()
+        pending = bot.get_updates(-1, timeout=0)
+        offset = (
+            max(
+                (
+                    update["update_id"]
+                    for update in pending
+                    if isinstance(update.get("update_id"), int)
+                ),
+                default=-1,
+            )
+            + 1
         )
-        + 1
-    )
-    code = secrets.token_urlsafe(6)
-    print(f"Open https://t.me/{username}?start={code} and press Start.")
-    print("Waiting for your private Telegram message (Ctrl-C to cancel)...")
+        code = secrets.token_urlsafe(6)
+        print(f"Open https://t.me/{username}?start={code} and press Start.")
+        print("Waiting for your private Telegram message (Ctrl-C to cancel)...")
 
-    while True:
-        for update in bot.get_updates(offset or None):
-            update_id = update.get("update_id")
-            if not isinstance(update_id, int):
-                continue
-            offset = update_id + 1
-            message = update.get("message")
-            if not isinstance(message, dict) or message.get("text") != f"/start {code}":
-                continue
-            sender = message.get("from")
-            chat = message.get("chat")
-            if (
-                not isinstance(sender, dict)
-                or not isinstance(chat, dict)
-                or chat.get("type") != "private"
-                or sender.get("is_bot") is True
-                or not isinstance(sender.get("id"), int)
-            ):
-                continue
-            label = sender.get("username") or sender.get("first_name") or sender["id"]
-            confirmed = _ask(_yes_no_select(f"Connect Telegram account {label}?", default=True))
-            if confirmed:
-                return sender["id"], offset
+        while True:
+            for update in bot.get_updates(offset or None):
+                update_id = update.get("update_id")
+                if not isinstance(update_id, int):
+                    continue
+                offset = update_id + 1
+                message = update.get("message")
+                if not isinstance(message, dict) or message.get("text") != f"/start {code}":
+                    continue
+                sender = message.get("from")
+                chat = message.get("chat")
+                if (
+                    not isinstance(sender, dict)
+                    or not isinstance(chat, dict)
+                    or chat.get("type") != "private"
+                    or sender.get("is_bot") is True
+                    or not isinstance(sender.get("id"), int)
+                ):
+                    continue
+                label = sender.get("username") or sender.get("first_name") or sender["id"]
+                confirmed = _ask(_yes_no_select(f"Connect Telegram account {label}?", default=True))
+                if confirmed:
+                    return sender["id"], offset
 
 
 def _ask(question: questionary.Question):
@@ -1657,7 +1899,7 @@ def _chat(session: ChatSession, store: MemoryStore) -> int:
     if not _ensure_chat_consent(store, session.locale):
         return 1
 
-    print("Commands: /case, /memory, /sessions [id], /interventions,")
+    print("Commands: /case, /memory [page], /sessions [page|id], /interventions [page],")
     print("          /correct <id> <text>,")
     print("          /forget <id>, /recap [weeks], /wellbeing, /retry, /crisis, /end, /help,")
     print("          /quit")
@@ -1725,6 +1967,9 @@ def _chat(session: ChatSession, store: MemoryStore) -> int:
 
 
 def _session_model_name(session: ChatSession, store: MemoryStore) -> str | None:
+    configured = getattr(session, "configured_model", None)
+    if isinstance(configured, str) and configured.strip():
+        return configured.strip()
     model = getattr(session, "model", None)
     if isinstance(model, str) and model.strip():
         return model.strip()
@@ -1743,10 +1988,12 @@ def _session_model_name(session: ChatSession, store: MemoryStore) -> str | None:
                 and (not isinstance(name, str) or state_model == f"{LOCAL_PREFIX}{name}")
             ):
                 return state_model
-            if isinstance(name, str) and ":" in name:
-                return name
-            if isinstance(system, str) and system and isinstance(name, str) and name:
-                return f"{system}:{name}"
+            if isinstance(name, str) and name:
+                prefix, sep, _rest = name.partition(":")
+                if sep and prefix.strip().lower() in _PROVIDER_ALIASES:
+                    return name
+                if isinstance(system, str) and system:
+                    return f"{system}:{name}"
     if isinstance(state_model, str) and state_model.strip():
         return state_model.strip()
     return None
@@ -1764,14 +2011,19 @@ def _report_failure(error: Exception, session: ChatSession, store: MemoryStore) 
     return failure.notice(locale=locale)
 
 
-def _chat_tui(session: ChatSession, store: MemoryStore) -> int:
+def _chat_tui(
+    session: ChatSession,
+    store: MemoryStore,
+    conversation_store: MemoryStore | None = None,
+) -> int:
     if not _ensure_chat_consent(store, session.locale):
         return 1
     from filo.tui import FiloApp
 
+    active_store = conversation_store or getattr(session, "memory", None) or store
     app = FiloApp(
         session,
-        store,
+        active_store,
         lambda command, output: _chat_command(
             command,
             session,
@@ -1779,6 +2031,7 @@ def _chat_tui(session: ChatSession, store: MemoryStore) -> int:
             output=output,
         ),
         lambda error: _report_failure(error, session, store),
+        settings_store=store,
     )
     app.run()
     return 0
@@ -1831,7 +2084,8 @@ def _chat_command(
     parts = command.split(maxsplit=2)
     name = parts[0]
     argument = command.partition(" ")[2].strip() or None
-    view = _StoreView(getattr(session, "memory", None) or store)
+    memory = getattr(session, "memory", None) or store
+    view = _StoreView(memory)
     try:
         if name == "/help":
             output("/case /memory [page] /sessions [page|id] /correct <id> <text>")
@@ -1851,7 +2105,7 @@ def _chat_command(
             output(view._interventions(argument))
         elif name == "/correct" and len(parts) == 3:
             output(
-                store.correct_claim(
+                memory.correct_claim(
                     ClaimCorrection(
                         memory_id=parts[1],
                         correction_quote=parts[2],
@@ -1863,22 +2117,22 @@ def _chat_command(
             )
         elif name == "/recap":
             weeks = int(parts[1]) if len(parts) > 1 else DEFAULT_RECAP_WEEKS
-            output(render_recap(build_recap(session.memory, weeks)))
+            output(render_recap(build_recap(memory, weeks)))
         elif name == "/wellbeing":
             output(
                 wellbeing_command(
                     command.partition(" ")[2],
-                    checks=session.memory,
+                    checks=memory,
                     settings=store,
                     locale=session.locale,
                     can_record=session.memory_mode is not MemoryMode.TRANSCRIPT_ONLY,
                 )
             )
         elif name == "/forget" and len(parts) >= 2 and parts[1].startswith("wb_"):
-            found = session.memory.forget_wellbeing_check(parts[1])
+            found = memory.forget_wellbeing_check(parts[1])
             output("Wellbeing check deleted." if found else "Wellbeing check not found.")
         elif name == "/forget" and len(parts) >= 2:
-            output(store.forget_claim(parts[1]).model_dump_json(indent=2))
+            output(memory.forget_claim(parts[1]).model_dump_json(indent=2))
         elif name == "/end":
             closed = session.end()
             message = (
@@ -1888,9 +2142,7 @@ def _chat_command(
             # Closing a session is a calm moment for the optional wellbeing check. A mode that
             # keeps no checks neither offers one nor records that it did.
             if session.memory_mode is MemoryMode.STANDARD:
-                offer = wellbeing_offer(
-                    checks=session.memory, settings=store, locale=session.locale
-                )
+                offer = wellbeing_offer(checks=memory, settings=store, locale=session.locale)
                 if offer:
                     output(offer)
         else:
