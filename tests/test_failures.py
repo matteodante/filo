@@ -2,8 +2,29 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import anthropic
+import httpx2
+import openai
 import pytest
-from pydantic_ai.exceptions import ModelHTTPError
+from google.genai import errors as google_errors
+from pydantic_ai.exceptions import (
+    ContentFilterError,
+    ModelAuthenticationError,
+    ModelConnectionError,
+    ModelContextWindowExceededError,
+    ModelEmptyResponseError,
+    ModelHTTPError,
+    ModelNotFoundError,
+    ModelOverloadedError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelRequestTimeout,
+    ModelServerError,
+    ModelTimeoutError,
+    ModelUnavailableError,
+    UnexpectedModelBehavior,
+    UsageLimitExceeded,
+)
 from pydantic_ai.models.function import FunctionModel
 from test_telegram_delivery import USER_TEXT, FakeBotApi, _archived_user_messages, _channel, _update
 
@@ -21,10 +42,28 @@ from filo.telegram import (
 )
 
 NOW = datetime(2026, 10, 16, 12, 0, tzinfo=UTC)
+PRIVATE_CANARY = "PRIVATE_USER_CONFESSION_CANARY_98765"
 
 
-def _http(status: int, body: object = None) -> ModelHTTPError:
-    return ModelHTTPError(status_code=status, model_name="gpt-5.6-sol", body=body)
+def _http(
+    status: int,
+    body: object = None,
+    *,
+    model_name: str = "gpt-5.6-sol",
+    provider_error_code: str | None = None,
+    provider_error_type: str | None = None,
+) -> ModelHTTPError:
+    return ModelHTTPError(
+        status_code=status,
+        model_name=model_name,
+        body=body,
+        provider_error_code=provider_error_code,
+        provider_error_type=provider_error_type,
+    )
+
+
+def _dummy_request() -> httpx2.Request:
+    return httpx2.Request("POST", "https://api.example.invalid/v1/responses")
 
 
 def test_usage_limit_reports_when_it_resets() -> None:
@@ -32,7 +71,8 @@ def test_usage_limit_reports_when_it_resets() -> None:
         _http(429, {"error": {"type": "usage_limit_reached", "resets_in_seconds": 7_500}}), NOW
     )
     absolute = classify(
-        _http(429, {"type": "usage_limit_reached", "resets_at": NOW.timestamp() + 600}), NOW
+        _http(429, {"error": {"type": "usage_limit_reached", "resets_at": NOW.timestamp() + 600}}),
+        NOW,
     )
     unknown = classify(_http(429, {"error": {"type": "usage_limit_reached"}}), NOW)
 
@@ -63,6 +103,8 @@ def test_login_problems_ask_for_filo_auth_login(error: Exception) -> None:
 
     assert failure.kind is FailureKind.LOGIN
     assert "filo auth login" in failure.message
+    assert "/retry" not in failure.notice()
+    assert "/crisis" in failure.notice()
 
 
 def test_login_problem_is_found_through_a_wrapping_error() -> None:
@@ -76,10 +118,27 @@ def test_login_problem_is_found_through_a_wrapping_error() -> None:
 
 
 def test_a_403_without_an_auth_code_is_not_a_login_problem() -> None:
-    failure = classify(_http(403, "<html>challenge</html>"), NOW)
+    failure = classify(_http(403, f"<html>challenge {PRIVATE_CANARY}</html>"), NOW)
 
     assert failure.kind is FailureKind.TRANSIENT
     assert "refused" in failure.message
+    assert PRIVATE_CANARY not in failure.notice()
+    assert "/retry" in failure.notice()
+    assert "/crisis" in failure.notice()
+
+
+def test_categorized_403_html_challenge_is_not_a_login_problem() -> None:
+    error = ModelHTTPError.for_category(
+        ModelAuthenticationError,
+        status_code=403,
+        model_name="gpt-6.2-sol",
+        body=f"<html>WAF challenge {PRIVATE_CANARY}</html>",
+    )
+    failure = classify(error, NOW, model="codex:gpt-6.2-sol")
+
+    assert failure.kind is FailureKind.TRANSIENT
+    assert "refused" in failure.message
+    assert PRIVATE_CANARY not in failure.notice()
 
 
 @pytest.mark.parametrize(
@@ -115,6 +174,8 @@ def test_a_full_context_points_to_end(error: Exception) -> None:
 
     assert failure.kind is FailureKind.CONTEXT_FULL
     assert "/end" in failure.message
+    assert "/retry" not in failure.notice()
+    assert "/crisis" in failure.notice()
 
 
 def test_setup_problem_keeps_its_instruction() -> None:
@@ -122,6 +183,8 @@ def test_setup_problem_keeps_its_instruction() -> None:
 
     assert failure.kind is FailureKind.SETUP
     assert failure.message == "Run `filo memory model install`."
+    assert "/retry" not in failure.notice()
+    assert "/crisis" in failure.notice()
 
 
 def test_provider_text_never_reaches_the_notice() -> None:
@@ -131,6 +194,542 @@ def test_provider_text_never_reaches_the_notice() -> None:
     assert "private" not in failure.notice()
     assert "/retry" in failure.notice()
     assert "/crisis" in failure.notice()
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    ("kwargs", "error", "expected_en", "expected_it", "expect_codex"),
+    [
+        (
+            {"model": "codex:gpt-6.2-sol"},
+            _http(401, {"error": {"message": PRIVATE_CANARY}}),
+            "filo auth login",
+            "filo auth login",
+            True,
+        ),
+        (
+            {"provider": "codex"},
+            ModelAuthenticationError("gpt-6.2-sol", PRIVATE_CANARY),
+            "filo auth login",
+            "filo auth login",
+            True,
+        ),
+        (
+            {"model": "openai:gpt-5"},
+            _http(401, {"error": {"code": "invalid_api_key", "message": PRIVATE_CANARY}}),
+            "OpenAI API key",
+            "chiave API di OpenAI",
+            False,
+        ),
+        (
+            {"provider": "anthropic"},
+            ModelHTTPError.for_category(
+                ModelAuthenticationError,
+                status_code=403,
+                model_name="claude-fable-5-1",
+                body={"error": {"type": "permission_error", "message": PRIVATE_CANARY}},
+            ),
+            "Anthropic API key",
+            "chiave API di Anthropic",
+            False,
+        ),
+        (
+            {"model": "google:gemini-helium"},
+            google_errors.ClientError(
+                401,
+                {"error": {"code": 401, "status": "UNAUTHENTICATED", "message": PRIVATE_CANARY}},
+            ),
+            "Google API key",
+            "chiave API di Google",
+            False,
+        ),
+        (
+            {"model": "google-gla:gemini-helium"},
+            _http(403, {"error": {"status": "PERMISSION_DENIED", "message": PRIVATE_CANARY}}),
+            "Google API key",
+            "chiave API di Google",
+            False,
+        ),
+        (
+            {"model": "openrouter:anthropic/claude-fable-5-1"},
+            _http(401, {"error": {"message": PRIVATE_CANARY}}),
+            "OpenRouter API key",
+            "chiave API di OpenRouter",
+            False,
+        ),
+        (
+            {"model": "local:qwen3"},
+            _http(401, {"error": {"message": PRIVATE_CANARY}}),
+            "FILO_LOCAL_API_KEY",
+            "FILO_LOCAL_API_KEY",
+            False,
+        ),
+        (
+            {"model": "ollama:llama3"},
+            ModelAuthenticationError("llama3", PRIVATE_CANARY),
+            "Ollama",
+            "Ollama",
+            False,
+        ),
+    ],
+)
+def test_provider_aware_auth_errors_in_en_and_it(
+    locale: str,
+    kwargs: dict[str, str],
+    error: Exception,
+    expected_en: str,
+    expected_it: str,
+    expect_codex: bool,
+) -> None:
+    failure = classify(error, NOW, locale=locale, **kwargs)
+    notice = failure.notice()
+
+    assert failure.kind is FailureKind.LOGIN
+    assert PRIVATE_CANARY not in notice
+    assert "/retry" not in notice
+    assert "/crisis" in notice
+    expected = expected_it if locale == "it-IT" else expected_en
+    assert expected in failure.message
+    if expect_codex:
+        assert "filo auth login" in failure.message
+    else:
+        assert "filo auth login" not in failure.message
+        assert "filo setup" in failure.message
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    ("kwargs", "error", "expected_provider_token"),
+    [
+        (
+            {"model": "openai:gpt-5"},
+            _http(
+                429,
+                {
+                    "error": {
+                        "code": "insufficient_quota",
+                        "type": "insufficient_quota",
+                        "message": PRIVATE_CANARY,
+                    }
+                },
+            ),
+            "OpenAI",
+        ),
+        (
+            {"provider": "openai"},
+            ModelQuotaExceededError("gpt-5", PRIVATE_CANARY),
+            "OpenAI",
+        ),
+        (
+            {"model": "openrouter:openai/gpt-5"},
+            _http(402, {"error": {"message": PRIVATE_CANARY}}),
+            "OpenRouter",
+        ),
+        (
+            {"model": "anthropic:claude-fable-5-1"},
+            _http(
+                400,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": f"Your credit balance is too low ({PRIVATE_CANARY})",
+                    },
+                },
+            ),
+            "Anthropic",
+        ),
+        (
+            {"model": "anthropic:claude-fable-5-1"},
+            _http(402, {"error": {"type": "billing_error", "message": PRIVATE_CANARY}}),
+            "Anthropic",
+        ),
+        (
+            {"model": "google:gemini-helium"},
+            ModelHTTPError.for_category(
+                ModelQuotaExceededError,
+                status_code=429,
+                model_name="gemini-helium",
+                body={"error": {"status": "RESOURCE_EXHAUSTED", "message": PRIVATE_CANARY}},
+            ),
+            "Google",
+        ),
+    ],
+)
+def test_quota_and_payment_errors_are_not_transient(
+    locale: str,
+    kwargs: dict[str, str],
+    error: Exception,
+    expected_provider_token: str,
+) -> None:
+    failure = classify(error, NOW, locale=locale, **kwargs)
+    notice = failure.notice()
+
+    assert failure.kind is FailureKind.USAGE_LIMIT
+    assert expected_provider_token in failure.message
+    assert "ChatGPT" not in failure.message
+    assert PRIVATE_CANARY not in notice
+    assert "/crisis" in notice
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+def test_codex_usage_limit_localized_en_and_it(locale: str) -> None:
+    error = ModelHTTPError.for_category(
+        ModelQuotaExceededError,
+        status_code=429,
+        model_name="gpt-6.2-sol",
+        body={
+            "error": {
+                "type": "usage_limit_reached",
+                "resets_in_seconds": 900,
+                "message": PRIVATE_CANARY,
+            }
+        },
+    )
+
+    failure = classify(error, NOW, model="codex:gpt-6.2-sol", locale=locale)
+    notice = failure.notice()
+
+    assert failure.kind is FailureKind.USAGE_LIMIT
+    assert "ChatGPT" in failure.message
+    assert "15 min" in failure.message
+    assert PRIVATE_CANARY not in notice
+    assert "/crisis" in notice
+    if locale == "it-IT":
+        assert "tra circa 15 min" in failure.message
+        assert "Invia /retry" in notice
+    else:
+        assert "in about 15 min" in failure.message
+        assert "Send /retry" in notice
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        (
+            {"model": "openai:gpt-5"},
+            _http(429, {"error": {"code": "rate_limit_exceeded", "message": PRIVATE_CANARY}}),
+        ),
+        (
+            {"model": "anthropic:claude-fable-5-1"},
+            ModelRateLimitError("claude-fable-5-1", PRIVATE_CANARY),
+        ),
+        (
+            {"model": "google:gemini-helium"},
+            google_errors.ClientError(
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": PRIVATE_CANARY,
+                    }
+                },
+            ),
+        ),
+        (
+            {"model": "openrouter:openai/gpt-5"},
+            _http(429, {"error": {"message": PRIVATE_CANARY}}),
+        ),
+    ],
+)
+def test_rate_limit_errors_stay_transient_across_providers(
+    locale: str, kwargs: dict[str, str], error: Exception
+) -> None:
+    failure = classify(error, NOW, locale=locale, **kwargs)
+    notice = failure.notice()
+
+    assert failure.kind is FailureKind.TRANSIENT
+    assert PRIVATE_CANARY not in notice
+    assert "/retry" in notice
+    assert "/crisis" in notice
+    if locale == "it-IT":
+        assert "frequenza" in failure.message
+    else:
+        assert "rate limiting" in failure.message
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        _http(529, {"error": {"type": "overloaded_error", "message": PRIVATE_CANARY}}),
+        _http(200, {"error": {"type": "overloaded_error", "message": PRIVATE_CANARY}}),
+        ModelOverloadedError("claude-fable-5-1", PRIVATE_CANARY),
+        ModelHTTPError.for_category(
+            ModelOverloadedError,
+            status_code=529,
+            model_name="claude-fable-5-1",
+            body={"error": {"type": "overloaded_error", "message": PRIVATE_CANARY}},
+        ),
+    ],
+)
+def test_overloaded_errors_classify_as_transient(locale: str, error: Exception) -> None:
+    failure = classify(error, NOW, model="anthropic:claude-fable-5-1", locale=locale)
+    notice = failure.notice()
+
+    assert failure.kind is FailureKind.TRANSIENT
+    assert PRIVATE_CANARY not in notice
+    assert "/retry" in notice
+    assert "/crisis" in notice
+    assert ("sovraccarico" if locale == "it-IT" else "overloaded") in failure.message
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        (
+            {"model": "openai:gpt-5"},
+            ModelContextWindowExceededError("gpt-5", PRIVATE_CANARY),
+        ),
+        (
+            {"model": "openai:gpt-5"},
+            ModelHTTPError.for_category(
+                ModelContextWindowExceededError,
+                status_code=400,
+                model_name="gpt-5",
+                body={"error": {"code": "context_length_exceeded", "message": PRIVATE_CANARY}},
+            ),
+        ),
+        (
+            {"model": "local:qwen3"},
+            _http(
+                400,
+                {
+                    "error": {
+                        "type": "exceed_context_size_error",
+                        "message": f"request exceeds n_ctx: {PRIVATE_CANARY}",
+                    }
+                },
+            ),
+        ),
+        (
+            {"model": "anthropic:claude-fable-5-1"},
+            _http(
+                400,
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": f"prompt is too long: 215000 tokens > 200000 ({PRIVATE_CANARY})",
+                    },
+                },
+            ),
+        ),
+        (
+            {"model": "google:gemini-helium"},
+            _http(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": (
+                            f"The input token count (1500000) exceeds the maximum number of "
+                            f"tokens allowed ({PRIVATE_CANARY})."
+                        ),
+                    }
+                },
+            ),
+        ),
+        (
+            {"model": "google:gemini-helium"},
+            google_errors.ClientError(
+                400,
+                {
+                    "error": {
+                        "code": 400,
+                        "status": "INVALID_ARGUMENT",
+                        "message": (
+                            f"The input token count (1500000) exceeds the maximum number of "
+                            f"tokens allowed ({PRIVATE_CANARY})."
+                        ),
+                    }
+                },
+            ),
+        ),
+        (
+            {"model": "openrouter:qwen/qwen3"},
+            _http(
+                400,
+                {
+                    "error": {
+                        "message": (
+                            f"This model's maximum context length is 32768 ({PRIVATE_CANARY})"
+                        )
+                    }
+                },
+            ),
+        ),
+    ],
+)
+def test_context_overflow_across_providers_in_en_and_it(
+    locale: str, kwargs: dict[str, str], error: Exception
+) -> None:
+    failure = classify(error, NOW, locale=locale, **kwargs)
+    notice = failure.notice()
+
+    assert failure.kind is FailureKind.CONTEXT_FULL
+    assert "/end" in failure.message
+    assert PRIVATE_CANARY not in notice
+    assert "/retry" not in notice
+    assert "/crisis" in notice
+
+
+def test_context_overflow_phrase_in_500_or_unrelated_400_is_not_misclassified() -> None:
+    server_echo = classify(
+        _http(500, {"error": {"message": f"prompt is too long {PRIVATE_CANARY}"}}),
+        NOW,
+        model="anthropic:claude-fable-5-1",
+    )
+    bad_arg = classify(
+        _http(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": f"Invalid tool schema field {PRIVATE_CANARY}",
+                }
+            },
+        ),
+        NOW,
+        model="google:gemini-helium",
+    )
+
+    assert server_echo.kind is FailureKind.TRANSIENT
+    assert bad_arg.kind is FailureKind.TRANSIENT
+    assert PRIVATE_CANARY not in server_echo.notice()
+    assert PRIVATE_CANARY not in bad_arg.notice()
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    ("kwargs", "error", "expected_en", "expected_it"),
+    [
+        (
+            {"model": "local:qwen3"},
+            httpx2.ConnectError(f"refused {PRIVATE_CANARY}"),
+            "FILO_LOCAL_BASE_URL",
+            "FILO_LOCAL_BASE_URL",
+        ),
+        (
+            {"model": "local:qwen3"},
+            openai.APIConnectionError(message=PRIVATE_CANARY, request=_dummy_request()),
+            "local model server",
+            "server del modello locale",
+        ),
+        (
+            {"model": "ollama:llama3"},
+            ModelConnectionError("llama3", PRIVATE_CANARY),
+            "Ollama",
+            "Ollama",
+        ),
+        (
+            {"model": "ollama:llama3"},
+            httpx2.ConnectError(f"refused {PRIVATE_CANARY}"),
+            "filo doctor",
+            "filo doctor",
+        ),
+        (
+            {"model": "anthropic:claude-fable-5-1"},
+            anthropic.APIConnectionError(message=PRIVATE_CANARY, request=_dummy_request()),
+            "network connection",
+            "connessione di rete",
+        ),
+        (
+            {"model": "local:qwen3"},
+            ModelTimeoutError("qwen3", PRIVATE_CANARY),
+            "local model server",
+            "server del modello locale",
+        ),
+        (
+            {"model": "ollama:llama3"},
+            ModelRequestTimeout("llama3", 60.0),
+            "Ollama",
+            "Ollama",
+        ),
+        (
+            {"model": "openai:gpt-5"},
+            openai.APITimeoutError(request=_dummy_request()),
+            "timed out",
+            "timeout",
+        ),
+    ],
+)
+def test_connection_and_timeout_errors_are_provider_clear_and_leak_free(
+    locale: str,
+    kwargs: dict[str, str],
+    error: Exception,
+    expected_en: str,
+    expected_it: str,
+) -> None:
+    failure = classify(error, NOW, locale=locale, **kwargs)
+    notice = failure.notice()
+
+    assert failure.kind is FailureKind.TRANSIENT
+    assert PRIVATE_CANARY not in notice
+    assert "/retry" in notice
+    assert "/crisis" in notice
+    assert (expected_it if locale == "it-IT" else expected_en) in failure.message
+
+
+@pytest.mark.parametrize("locale", ["en-US", "it-IT"])
+@pytest.mark.parametrize(
+    ("error", "expected_kind", "expect_retry"),
+    [
+        (ModelUnavailableError("gpt-5", PRIVATE_CANARY), FailureKind.TRANSIENT, True),
+        (ModelServerError("gpt-5", PRIVATE_CANARY), FailureKind.TRANSIENT, True),
+        (
+            UsageLimitExceeded(f"exceeded request_limit: {PRIVATE_CANARY}"),
+            FailureKind.TRANSIENT,
+            True,
+        ),
+        (
+            UnexpectedModelBehavior(PRIVATE_CANARY, body=f'{{"echo": "{PRIVATE_CANARY}"}}'),
+            FailureKind.TRANSIENT,
+            True,
+        ),
+        (
+            ContentFilterError(PRIVATE_CANARY, body=f'["{PRIVATE_CANARY}"]'),
+            FailureKind.TRANSIENT,
+            True,
+        ),
+        (
+            ModelEmptyResponseError("gpt-5", PRIVATE_CANARY, body={"echo": PRIVATE_CANARY}),
+            FailureKind.TRANSIENT,
+            True,
+        ),
+        (ModelNotFoundError("openai:missing", PRIVATE_CANARY), FailureKind.SETUP, False),
+    ],
+)
+def test_typed_pydantic_ai_errors_never_leak_raw_text(
+    locale: str,
+    error: Exception,
+    expected_kind: FailureKind,
+    expect_retry: bool,
+) -> None:
+    failure = classify(error, NOW, model="openai:gpt-5", locale=locale)
+    notice = failure.notice()
+
+    assert failure.kind is expected_kind
+    assert PRIVATE_CANARY not in notice
+    assert ("/retry" in notice) is expect_retry
+    assert "/crisis" in notice
+
+
+def test_notice_respects_retry_false_and_locale_override() -> None:
+    failure = classify(ModelServerError("gpt-5", PRIVATE_CANARY), NOW, locale="en-US")
+
+    no_retry = failure.notice(retry=False)
+    italian = failure.notice(locale="it-IT")
+
+    assert "/retry" not in no_retry
+    assert "/crisis" in no_retry
+    assert "Invia /retry" in italian
+    assert "/crisis mostra i contatti di emergenza" in italian
 
 
 def test_telegram_retries_the_failed_message_and_records_the_failure(
