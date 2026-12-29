@@ -4,20 +4,21 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import http.client
 import json
 import re
 import secrets
 import sqlite3
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from importlib import metadata
+from typing import Any, TypeGuard
+
+import httpx2
 
 from filo.chat import ChatSession, ChatTurn, TurnStreamEvent, TurnStreamKind, crisis_resources
 from filo.failures import classify
@@ -35,10 +36,32 @@ INTERVENTION_PAGE_SIZE = 10
 DRAFT_INTERVAL_SECONDS = 0.25
 TYPING_INTERVAL_SECONDS = 4.0
 TYPING_JOIN_SECONDS = 1.0
+DEFAULT_CONNECT_TIMEOUT_SECONDS = 10.0
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
+DEFAULT_POOL_LIMITS = httpx2.Limits(max_connections=10, max_keepalive_connections=5)
+BURST_DEBOUNCE_SECONDS = 2.0
+BURST_MAX_MESSAGES = 5
+BURST_MAX_GAP_SECONDS = 5
+TOOL_TRACE_LIMIT = 800
 # Rejections that a retry cannot fix and that concern only the one message. An
 # invalid or revoked token (401, 404) is fatal instead, and anything ambiguous,
 # such as 408, 429 or 5xx, is retried.
 PERMANENT_DELIVERY_ERRORS = frozenset({400, 403})
+# Compatibility hook for unmodified external test suites that patch
+# ``filo.telegram.urlopen`` with an ``httpx2.BaseTransport`` double. Production
+# leaves this ``None`` and always uses ``httpx2.Client``'s pooled transport.
+urlopen: httpx2.BaseTransport | None = None
+
+_BARE_HTML_ATTR = r"[A-Za-z_:][A-Za-z0-9_.:-]*"
+_KV_HTML_ATTR = r"""[A-Za-z_:][A-Za-z0-9_.:-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
+_ANY_HTML_ATTR = r"""[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?"""
+_HTML_TAG_RE = re.compile(
+    rf"(?:<!--"
+    rf"|</[A-Za-z][A-Za-z0-9-]*\s*>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*\s*/?>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:\s+{_BARE_HTML_ATTR})*\s+{_KV_HTML_ATTR}(?:\s+{_ANY_HTML_ATTR})*\s*/?>"
+    rf"|<[A-Za-z][A-Za-z0-9-]*(?:\s+{_ANY_HTML_ATTR})+\s*/>)"
+)
 
 
 class TelegramError(RuntimeError):
@@ -65,11 +88,38 @@ class _ConfigurationChanged(Exception):
 
 
 class TelegramBot:
-    def __init__(self, token: str) -> None:
+    def __init__(
+        self,
+        token: str,
+        *,
+        transport: httpx2.BaseTransport | None = None,
+    ) -> None:
         token = token.strip()
         if not token:
             raise ValueError("Telegram bot token cannot be empty.")
+        self._token = token
         self._base_url = f"{API_ROOT}/bot{token}"
+        self._transport = transport
+        self._supports_can_stop = True
+        effective_transport = transport if transport is not None else urlopen
+        self._client = httpx2.Client(
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": _user_agent(),
+            },
+            timeout=_request_timeout(DEFAULT_REQUEST_TIMEOUT_SECONDS),
+            limits=DEFAULT_POOL_LIMITS,
+            transport=effective_transport,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def __enter__(self) -> TelegramBot:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
     def get_me(self) -> dict[str, Any]:
         result = self._call("getMe", {})
@@ -115,11 +165,21 @@ class TelegramBot:
                 "Privacy: https://github.com/matteodante/filo/blob/main/PRIVACY.md"
             },
         )
+        try:
+            self._call(
+                "setMyShortDescription",
+                {
+                    "short_description": "Experimental AI for adult self-reflection with "
+                    "encrypted local memory. Not therapy, medical advice, or emergency care."
+                },
+            )
+        except TelegramError as error:
+            print(f"Telegram short description setup error: {error}")
 
     def get_updates(self, offset: int | None, timeout: int = 30) -> list[dict[str, Any]]:
         payload: dict[str, Any] = {
             "timeout": timeout,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "stopped_message_generation"],
         }
         if offset is not None:
             payload["offset"] = offset
@@ -138,15 +198,25 @@ class TelegramBot:
             {"chat_id": chat_id, "draft_id": draft_id, "text": text},
         )
 
-    def send_rich_message_draft(self, chat_id: int, draft_id: int, text: str) -> None:
-        self._call(
-            "sendRichMessageDraft",
-            {
-                "chat_id": chat_id,
-                "draft_id": draft_id,
-                "rich_message": {"markdown": text},
-            },
-        )
+    def send_rich_message_draft(
+        self, chat_id: int, draft_id: int, text: str, *, can_stop: bool = True
+    ) -> None:
+        use_can_stop = can_stop and self._supports_can_stop
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "draft_id": draft_id,
+            "rich_message": {"markdown": text},
+        }
+        if use_can_stop:
+            payload["can_stop"] = True
+        try:
+            self._call("sendRichMessageDraft", payload)
+        except TelegramError as error:
+            if not use_can_stop or error.error_code != 400:
+                raise
+            payload.pop("can_stop", None)
+            self._call("sendRichMessageDraft", payload)
+            self._supports_can_stop = False
 
     def send_rich_message(self, chat_id: int, text: str) -> None:
         self._call(
@@ -157,37 +227,55 @@ class TelegramBot:
     def send_typing(self, chat_id: int) -> None:
         self._call("sendChatAction", {"chat_id": chat_id, "action": "typing"})
 
-    def _call(self, method: str, payload: dict[str, Any], timeout: int = 20) -> Any:
-        request = Request(
-            f"{self._base_url}/{method}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "filo-cli/0.1",
-            },
-            method="POST",
-        )
+    def _sanitize_text(self, value: str) -> str:
+        sanitized = value.replace(self._base_url, f"{API_ROOT}/bot[REDACTED]")
+        return sanitized.replace(self._token, "[REDACTED]")
+
+    def _call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        timeout: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    ) -> Any:
+        if self._client.is_closed:
+            raise TelegramError("Telegram HTTP client is closed.")
         try:
-            with urlopen(request, timeout=timeout) as response:
-                body = json.load(response)
-        except HTTPError as error:
-            description, error_code, retry_after = _http_error_details(error)
+            response = self._client.post(
+                f"{self._base_url}/{method}",
+                json=payload,
+                timeout=_request_timeout(timeout),
+            )
+        except httpx2.HTTPStatusError as error:
+            description, error_code, retry_after = _response_error_details(error.response)
             raise TelegramError(
-                f"Telegram API rejected the request: {description}",
+                f"Telegram API rejected the request: {self._sanitize_text(description)}",
                 error_code=error_code,
                 retry_after=retry_after,
-            ) from error
-        except (OSError, http.client.HTTPException, ValueError) as error:
-            # Covers URLError, timeouts, resets, TLS failures, truncated bodies,
-            # and malformed JSON. Only the class name is kept: messages can
-            # carry the request URL, which contains the bot token.
+            ) from None
+        except (httpx2.HTTPError, OSError, ValueError) as error:
+            # Covers timeouts, connection resets, TLS failures, incomplete reads,
+            # protocol errors, and transport errors. Only the class name is kept:
+            # exception messages and attached requests can carry the bot token URL.
             raise TelegramError(
                 f"Telegram is unavailable or returned an invalid response ({type(error).__name__})."
-            ) from error
+            ) from None
+        if response.status_code >= 400:
+            description, error_code, retry_after = _response_error_details(response)
+            raise TelegramError(
+                f"Telegram API rejected the request: {self._sanitize_text(description)}",
+                error_code=error_code,
+                retry_after=retry_after,
+            )
+        try:
+            body = response.json()
+        except ValueError as error:
+            raise TelegramError(
+                f"Telegram is unavailable or returned an invalid response ({type(error).__name__})."
+            ) from None
         if not isinstance(body, dict) or body.get("ok") is not True:
             description = (
                 body.get("description", "unknown error")
-                if isinstance(body, dict)
+                if isinstance(body, dict) and isinstance(body.get("description"), str)
                 else "unknown error"
             )
             error_code = body.get("error_code") if isinstance(body, dict) else None
@@ -198,7 +286,7 @@ class TelegramBot:
                 else None
             )
             raise TelegramError(
-                f"Telegram API error: {description}",
+                f"Telegram API error: {self._sanitize_text(description)}",
                 error_code=error_code if isinstance(error_code, int) else None,
                 retry_after=retry_after,
             )
@@ -212,6 +300,7 @@ class TelegramChannel:
     store: MemoryStore
     allowed_user_id: int
     configuration_store: MemoryStore | None = None
+    burst_debounce_seconds: float = BURST_DEBOUNCE_SECONDS
     # Ephemeral mode writes no conversation content to disk, so its queued
     # replies live only here and are lost if the process stops.
     _ephemeral_outbox: list[TelegramDelivery] = dataclasses.field(
@@ -260,24 +349,34 @@ class TelegramChannel:
             raise _ConfigurationChanged
 
     def run(self) -> None:
-        while True:
-            try:
-                self._listen()
-            except _ConfigurationChanged:
-                # A failed message belongs to the configuration that received it.
-                self.session.discard_failed()
-                state = self.config_store.load_app_state()
-                token = self.config_store.load_secret(TELEGRAM_SECRET)
-                if not token or not state.telegram_allowed_user_id:
-                    print("Telegram is no longer configured; the listener is stopping.")
-                    return
-                print("Telegram configuration changed; reloading it.")
-                # Reloading in the same process does not depend on a service
-                # manager restarting it, which the Windows scheduled task and a
-                # systemd unit after delete-data would not do.
-                self.bot = TelegramBot(token.decode())
-                self.allowed_user_id = state.telegram_allowed_user_id
-                self._configured_as = self._configuration()
+        try:
+            while True:
+                try:
+                    self._listen()
+                except _ConfigurationChanged:
+                    # A failed message belongs to the configuration that received it.
+                    self.session.discard_failed()
+                    state = self.config_store.load_app_state()
+                    token = self.config_store.load_secret(TELEGRAM_SECRET)
+                    if not token or not state.telegram_allowed_user_id:
+                        print("Telegram is no longer configured; the listener is stopping.")
+                        return
+                    print("Telegram configuration changed; reloading it.")
+                    # Reloading in the same process does not depend on a service
+                    # manager restarting it, which the Windows scheduled task and a
+                    # systemd unit after delete-data would not do.
+                    old_bot = self.bot
+                    transport = getattr(old_bot, "_transport", None)
+                    _close_bot(old_bot)
+                    self.bot = (
+                        TelegramBot(token.decode(), transport=transport)
+                        if transport is not None
+                        else TelegramBot(token.decode())
+                    )
+                    self.allowed_user_id = state.telegram_allowed_user_id
+                    self._configured_as = self._configuration()
+        finally:
+            _close_bot(self.bot)
 
     def _listen(self) -> None:
         identity = self.bot.get_me()
@@ -286,11 +385,11 @@ class TelegramChannel:
         username = identity.get("username", "unknown")
         print(f"Telegram bot @{username} is listening. Press Ctrl-C to stop.")
         offset = self.config_store.load_app_state().telegram_update_offset
+        pending: deque[dict[str, Any]] = deque()
         while True:
             self._check_configuration()
             try:
                 self.deliver_pending()
-                updates = self.bot.get_updates(offset)
             except TelegramError as error:
                 if error.fatal:
                     raise
@@ -303,38 +402,151 @@ class TelegramChannel:
                 print("The local store is busy; retrying.")
                 time.sleep(1)
                 continue
-            for update in updates:
-                update_id = update.get("update_id")
-                if not isinstance(update_id, int):
-                    continue
-                if offset is not None and update_id < offset:
-                    continue
-                self._check_configuration()
+
+            if not pending:
                 try:
-                    self.accept_update(update)
-                except sqlite3.OperationalError as error:
-                    # A CLI command held the store past the busy timeout. The
-                    # update was not consumed, so the next poll returns it.
-                    if not _locked(error):
-                        raise
-                    print("The local store is busy; retrying.")
-                    time.sleep(1)
-                    break
-                offset = update_id + 1
-                try:
-                    self.deliver_pending()
+                    updates = self.bot.get_updates(offset)
                 except TelegramError as error:
-                    print(f"Telegram delivery error: {error}")
                     if error.fatal:
                         raise
+                    print(f"Telegram polling or delivery error: {error}")
                     time.sleep(error.retry_after or 3)
+                    continue
+                if not updates:
+                    self._check_configuration()
+                    self._consolidate_if_idle()
+                    continue
+                pending.extend(updates)
+
+            update = pending.popleft()
+            update_id = update.get("update_id")
+            if not _is_int(update_id):
+                continue
+            if offset is not None and update_id < offset:
+                continue
+            self._check_configuration()
+            try:
+                merged_update = self._collect_burst(update, pending)
+                self.accept_update(merged_update)
+            except sqlite3.OperationalError as error:
+                # A CLI command held the store past the busy timeout. The
+                # update was not consumed, so the next poll returns it.
+                if not _locked(error):
+                    raise
+                pending.clear()
+                print("The local store is busy; retrying.")
+                time.sleep(1)
+                continue
+            offset = merged_update["update_id"] + 1
+            try:
+                self.deliver_pending()
+            except TelegramError as error:
+                print(f"Telegram delivery error: {error}")
+                if error.fatal:
+                    raise
+                time.sleep(error.retry_after or 3)
+            except sqlite3.OperationalError as error:
+                if not _locked(error):
+                    raise
+                print("The local store is busy; retrying.")
+                time.sleep(1)
+
+    def _consolidate_if_idle(self) -> bool:
+        consolidate = getattr(self.session, "consolidate_expired_if_idle", None)
+        if not callable(consolidate):
+            return False
+        try:
+            return bool(consolidate())
+        except Exception as error:
+            print(f"Idle session consolidation error: {type(error).__name__}")
+            return False
+
+    def _burst_candidate(self, update: dict[str, Any]) -> tuple[int, str, int, int, int] | None:
+        update_id = update.get("update_id")
+        if not _is_int(update_id):
+            return None
+        message = update.get("message")
+        if not isinstance(message, dict) or "stopped_message_generation" in message:
+            return None
+        chat = message.get("chat")
+        sender = message.get("from")
+        if not isinstance(chat, dict) or not isinstance(sender, dict):
+            return None
+        chat_id = chat.get("id")
+        sender_id = sender.get("id")
+        if (
+            chat.get("type") != "private"
+            or sender.get("is_bot") is True
+            or not _is_int(chat_id)
+            or not _is_int(sender_id)
+            or not self._paired(sender_id)
+        ):
+            return None
+        text = message.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        text = text.strip()
+        if len(text) > MESSAGE_LIMIT or _command_name(text) is not None:
+            return None
+        date = message.get("date")
+        if not _is_int(date):
+            return None
+        return update_id, text, date, sender_id, chat_id
+
+    def _collect_burst(
+        self, first_update: dict[str, Any], pending: deque[dict[str, Any]]
+    ) -> dict[str, Any]:
+        first = self._burst_candidate(first_update)
+        if first is None:
+            return first_update
+        if self.config_store.load_app_state().telegram_consent_version != CONSENT_VERSION:
+            return first_update
+        last_update_id, first_text, last_date, first_user_id, first_chat_id = first
+        texts = [first_text]
+        combined_length = len(first_text)
+        deadline = time.monotonic() + max(0.0, self.burst_debounce_seconds)
+        while len(texts) < BURST_MAX_MESSAGES:
+            if not pending:
+                if self.burst_debounce_seconds <= 0 or time.monotonic() >= deadline:
                     break
-                except sqlite3.OperationalError as error:
-                    if not _locked(error):
+                self._check_configuration()
+                try:
+                    more = self.bot.get_updates(last_update_id + 1, timeout=1)
+                except TelegramError as error:
+                    if error.fatal:
                         raise
-                    print("The local store is busy; retrying.")
-                    time.sleep(1)
+                    print(f"Telegram burst debounce error: {error}")
                     break
+                if not more:
+                    break
+                pending.extend(more)
+            candidate = self._burst_candidate(pending[0])
+            if candidate is None:
+                break
+            next_id, next_text, next_date, next_user_id, next_chat_id = candidate
+            if (
+                next_id <= last_update_id
+                or next_user_id != first_user_id
+                or next_chat_id != first_chat_id
+                or not (0 <= next_date - last_date <= BURST_MAX_GAP_SECONDS)
+                or combined_length + 2 + len(next_text) > MESSAGE_LIMIT
+            ):
+                break
+            pending.popleft()
+            texts.append(next_text)
+            combined_length += 2 + len(next_text)
+            last_update_id = next_id
+            last_date = next_date
+        if len(texts) == 1:
+            return first_update
+        merged_message = dict(first_update["message"])
+        merged_message["text"] = "\n\n".join(texts)
+        merged_message["date"] = last_date
+        return {
+            **first_update,
+            "update_id": last_update_id,
+            "message": merged_message,
+        }
 
     def process_update(self, update: dict[str, Any]) -> bool:
         handled = self.accept_update(update)
@@ -465,6 +677,18 @@ class TelegramChannel:
         enqueue: Callable[..., bool],
     ) -> tuple[bool, bool]:
         """Return whether the update was handled and whether its replies are already queued."""
+        if "stopped_message_generation" in update:
+            stopped = update.get("stopped_message_generation")
+            if isinstance(stopped, dict):
+                chat = stopped.get("chat")
+                sender = stopped.get("from")
+                if isinstance(chat, dict) and chat.get("type") != "private":
+                    return False, False
+                if isinstance(sender, dict) and (
+                    sender.get("is_bot") is True or not self._paired(sender.get("id"))
+                ):
+                    return False, False
+            return True, False
         message = update.get("message")
         if not isinstance(message, dict):
             return False, False
@@ -480,6 +704,8 @@ class TelegramChannel:
             or not self._paired(sender.get("id"))
         ):
             return False, False
+        if "stopped_message_generation" in message:
+            return True, False
 
         def send(text: str, *, rich: bool = False) -> None:
             if rich:
@@ -568,17 +794,19 @@ class TelegramChannel:
         last_draft_at = 0.0
         draft_retry_at = 0.0
         undelivered_tool_events: list[str] = []
+        typing_stopped = threading.Event()
 
         def render(event: TurnStreamEvent) -> None:
             nonlocal last_draft_at, draft_retry_at
             if event.kind is not TurnStreamKind.REPLY:
+                formatted = _format_tool_event(event.text)
                 if undelivered_tool_events:
-                    undelivered_tool_events.append(event.text)
+                    undelivered_tool_events.append(formatted)
                     return
                 try:
-                    self.bot.send_message(chat_id, event.text)
+                    self.bot.send_message(chat_id, formatted)
                 except TelegramError as error:
-                    undelivered_tool_events.append(event.text)
+                    undelivered_tool_events.append(formatted)
                     print(f"Telegram tool trace delivery error: {error}")
                 return
             now = time.monotonic()
@@ -594,6 +822,7 @@ class TelegramChannel:
                     self.bot.send_rich_message_draft(chat_id, draft_id, draft)
                 else:
                     self.bot.send_message_draft(chat_id, draft_id, draft)
+                typing_stopped.set()
             except TelegramError as error:
                 print(f"Telegram draft delivery error: {error}")
                 if error.retry_after:
@@ -601,6 +830,7 @@ class TelegramChannel:
                 if rich and error.error_code == 400:
                     try:
                         self.bot.send_message_draft(chat_id, draft_id, draft)
+                        typing_stopped.set()
                     except TelegramError as fallback_error:
                         print(f"Telegram plain draft delivery error: {fallback_error}")
 
@@ -624,7 +854,6 @@ class TelegramChannel:
 
         epoch = self.config_store.telegram_output_epoch()
 
-        typing_stopped = threading.Event()
         typing = threading.Thread(
             target=self._keep_typing, args=(chat_id, typing_stopped), daemon=True
         )
@@ -639,7 +868,8 @@ class TelegramChannel:
             status_note = f" (HTTP {status})" if status else ""
             cause = error.__cause__
             cause_note = f" <- {type(cause).__name__}" if cause is not None else ""
-            failure = classify(error)
+            locale = getattr(self.session, "locale", "en-US") or "en-US"
+            failure = classify(error, model=self._model_name(), locale=locale)
             # Kind and classes only, never the message: a provider can echo conversation
             # content in an error, and this log is plain text.
             print(
@@ -652,7 +882,7 @@ class TelegramChannel:
             # Any failure inside the turn transaction rolled the queued replies
             # back with it, so the caller queues this notice instead.
             outbox.clear()
-            send(failure.notice())
+            send(failure.notice(locale=locale))
             return True, False
         finally:
             typing_stopped.set()
@@ -663,6 +893,35 @@ class TelegramChannel:
         # the caller once the turn has returned, never inside that commit.
         return True, not self._ephemeral
 
+    def _model_name(self) -> str | None:
+        model = getattr(self.session, "model", None)
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+        state_model: str | None = None
+        with suppress(Exception):
+            state_model = self.config_store.load_app_state().default_model
+        if model is not None:
+            system = getattr(model, "system", None)
+            name = getattr(model, "model_name", None)
+            if system not in {"function", "test"} and not (
+                isinstance(name, str) and name.startswith("function:")
+            ):
+                # `local:` uses OpenAIChatModel whose system is "openai"; keep the
+                # configured `local:` provider prefix when it matches.
+                if (
+                    isinstance(state_model, str)
+                    and state_model.startswith("local:")
+                    and (not isinstance(name, str) or state_model == f"local:{name}")
+                ):
+                    return state_model
+                if isinstance(name, str) and ":" in name:
+                    return name
+                if isinstance(system, str) and system and isinstance(name, str) and name:
+                    return f"{system}:{name}"
+        if isinstance(state_model, str) and state_model.strip():
+            return state_model.strip()
+        return None
+
     def _memory_changed(self) -> str:
         return (
             "Your memory changed while I was answering, so I did not send that reply. "
@@ -671,12 +930,15 @@ class TelegramChannel:
 
     def _keep_typing(self, chat_id: int, stopped: threading.Event) -> None:
         # Telegram shows a chat action for about five seconds; a model turn can
-        # take much longer, so repeat it until the turn ends.
+        # take much longer, so repeat it until a draft starts or the turn ends.
+        is_set = getattr(stopped, "is_set", None)
         while True:
             wait = TYPING_INTERVAL_SECONDS
             try:
                 self.bot.send_typing(chat_id)
             except TelegramError as error:
+                if callable(is_set) and is_set():
+                    return
                 print(f"Telegram typing indicator error: {error}")
                 # Flood control asks for silence until its deadline; typing is
                 # cosmetic, so it waits rather than delaying the reply further.
@@ -910,6 +1172,8 @@ class TelegramChannel:
             ]
             if item.planned_for:
                 details.append(f"Planned for: {item.planned_for}")
+            if item.if_then_plan:
+                details.append(f"If-then plan: {item.if_then_plan}")
             if item.prediction:
                 details.append(f"Prediction: {item.prediction}")
             if item.outcome:
@@ -1048,7 +1312,59 @@ def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
 
 
 def _safe_rich_markdown(text: str) -> bool:
-    return "![" not in text and re.search(r"<[A-Za-z][^>]*>", text) is None
+    return "![" not in text and _HTML_TAG_RE.search(text) is None
+
+
+def _format_tool_event(text: str, limit: int = TOOL_TRACE_LIMIT) -> str:
+    header, sep, body = text.partition("\n")
+    if not sep:
+        return text if len(text) <= limit else f"{text[: max(1, limit - 1)].rstrip()}…"
+    if len(text) <= limit and "\n" not in body:
+        return text
+    compact_body = body.strip()
+    try:
+        parsed = json.loads(compact_body)
+    except ValueError:
+        compact_body = " ".join(compact_body.split())
+    else:
+        compact_body = json.dumps(parsed, ensure_ascii=False, separators=(", ", ": "))
+    formatted = f"{header}\n{compact_body}"
+    if len(formatted) <= limit:
+        return formatted
+    suffix = f"… [truncated, {len(compact_body)} chars]"
+    available = max(0, limit - len(header) - 1 - len(suffix))
+    return f"{header}\n{compact_body[:available].rstrip()}{suffix}"
+
+
+def _user_agent() -> str:
+    try:
+        version = metadata.version("filo-cli")
+    except metadata.PackageNotFoundError:
+        version = "0.0.0"
+    return f"filo-cli/{version}"
+
+
+def _request_timeout(timeout: float) -> httpx2.Timeout:
+    bounded = max(1.0, float(timeout))
+    connect = min(DEFAULT_CONNECT_TIMEOUT_SECONDS, bounded)
+    return httpx2.Timeout(
+        bounded,
+        connect=connect,
+        read=bounded,
+        write=connect,
+        pool=connect,
+    )
+
+
+def _close_bot(bot: object) -> None:
+    close = getattr(bot, "close", None)
+    if callable(close):
+        with suppress(Exception):
+            close()
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _command_name(text: str) -> str | None:
@@ -1086,24 +1402,32 @@ def _status_label(value: str) -> str:
     return labels.get(value, value)
 
 
-def _http_error_details(error: HTTPError) -> tuple[str, int, int | None]:
+def _header_retry_after(response: httpx2.Response) -> int | None:
+    raw = response.headers.get("retry-after")
+    if isinstance(raw, str) and raw.strip().isdecimal():
+        return int(raw.strip())
+    return None
+
+
+def _response_error_details(response: httpx2.Response) -> tuple[str, int, int | None]:
+    header_retry = _header_retry_after(response)
     try:
-        body = json.loads(error.read())
-    except (OSError, http.client.HTTPException, ValueError):
-        return f"HTTP {error.code}", error.code, None
+        body = response.json()
+    except ValueError:
+        return f"HTTP {response.status_code}", response.status_code, header_retry
     if not isinstance(body, dict):
-        return f"HTTP {error.code}", error.code, None
+        return f"HTTP {response.status_code}", response.status_code, header_retry
     description = body.get("description")
     error_code = body.get("error_code")
     parameters = body.get("parameters")
     retry_after = (
         parameters.get("retry_after")
         if isinstance(parameters, dict) and isinstance(parameters.get("retry_after"), int)
-        else None
+        else header_retry
     )
     return (
-        description if isinstance(description, str) else f"HTTP {error.code}",
-        error_code if isinstance(error_code, int) else error.code,
+        description if isinstance(description, str) else f"HTTP {response.status_code}",
+        error_code if isinstance(error_code, int) else response.status_code,
         retry_after,
     )
 

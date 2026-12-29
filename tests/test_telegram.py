@@ -1,16 +1,24 @@
-from io import BytesIO
+import json
+import ssl
+import threading
+import time
+from importlib import metadata
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
 
+import httpx2
 import pytest
+from pydantic_ai.exceptions import ModelAuthenticationError
 
 from filo.chat import ChatTurn, TurnStreamEvent, TurnStreamKind, crisis_resources
-from filo.memory import MemoryKind, MemoryMode, MemoryStore, UserReport
+from filo.memory import InterventionState, MemoryKind, MemoryMode, MemoryStore, UserReport
 from filo.telegram import (
+    TOOL_TRACE_LIMIT,
     TelegramBot,
     TelegramChannel,
     TelegramError,
+    _format_tool_event,
+    _safe_rich_markdown,
     split_message,
 )
 
@@ -19,6 +27,7 @@ class FakeBot:
     def __init__(self, updates: list[list[dict[str, Any]]] | None = None) -> None:
         self.messages: list[tuple[int, str]] = []
         self.updates = iter(updates or [])
+        self.poll_calls: list[tuple[int | None, int]] = []
         self.deleted_webhook = False
         self.commands_set = False
         self.typing: list[int] = []
@@ -26,6 +35,10 @@ class FakeBot:
         self.message_drafts: list[tuple[int, int, str]] = []
         self.rich_drafts: list[tuple[int, int, str]] = []
         self.rich_messages: list[tuple[int, str]] = []
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
 
     def get_me(self) -> dict[str, str]:
         return {"username": "test_filo_bot"}
@@ -38,6 +51,7 @@ class FakeBot:
         self.interface = chat_id
 
     def get_updates(self, offset: int | None, timeout: int = 30) -> list[dict[str, Any]]:
+        self.poll_calls.append((offset, timeout))
         try:
             return next(self.updates)
         except StopIteration as error:
@@ -86,14 +100,19 @@ def _committed(turn: ChatTurn, on_commit: object | None) -> ChatTurn:
     return turn
 
 
-def private_update(update_id: int, user_id: int, text: str) -> dict[str, Any]:
+def private_update(
+    update_id: int, user_id: int, text: str, *, date: int | None = None
+) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        "from": {"id": user_id},
+        "chat": {"id": user_id, "type": "private"},
+        "text": text,
+    }
+    if date is not None:
+        message["date"] = date
     return {
         "update_id": update_id,
-        "message": {
-            "from": {"id": user_id},
-            "chat": {"id": user_id, "type": "private"},
-            "text": text,
-        },
+        "message": message,
     }
 
 
@@ -495,6 +514,32 @@ def test_bot_configures_commands_only_for_allowlisted_chat(
     }
     assert calls[2][0] == "setMyDescription"
     assert "PRIVACY.md" in calls[2][1]["description"]
+    assert calls[3][0] == "setMyShortDescription"
+    assert len(calls[3][1]["short_description"]) <= 120
+    assert "Not therapy" in calls[3][1]["short_description"]
+
+
+def test_bot_short_description_rejection_is_non_fatal() -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        method = request.url.path.rsplit("/", 1)[-1]
+        seen.append(method)
+        if method == "setMyShortDescription":
+            return httpx2.Response(
+                400, json={"ok": False, "error_code": 400, "description": "Bad Request"}
+            )
+        return httpx2.Response(200, json={"ok": True, "result": True})
+
+    with TelegramBot("token", transport=httpx2.MockTransport(handler)) as bot:
+        bot.configure_interface(42)
+
+    assert seen == [
+        "deleteMyCommands",
+        "setMyCommands",
+        "setMyDescription",
+        "setMyShortDescription",
+    ]
 
 
 def test_bot_uses_native_rich_draft_and_final_message(
@@ -510,6 +555,7 @@ def test_bot_uses_native_rich_draft_and_final_message(
 
     bot.send_rich_message_draft(42, 7, "**Partial**")
     bot.send_rich_message(42, "**Complete**")
+    bot.close()
 
     assert calls == [
         (
@@ -518,6 +564,7 @@ def test_bot_uses_native_rich_draft_and_final_message(
                 "chat_id": 42,
                 "draft_id": 7,
                 "rich_message": {"markdown": "**Partial**"},
+                "can_stop": True,
             },
         ),
         (
@@ -527,31 +574,231 @@ def test_bot_uses_native_rich_draft_and_final_message(
     ]
 
 
-def test_bot_preserves_retry_after_from_telegram(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    body = BytesIO(
-        b'{"ok":false,"error_code":429,"description":"Too Many Requests",'
-        b'"parameters":{"retry_after":6}}'
-    )
-    error = HTTPError(
-        "https://api.telegram.org",
-        429,
-        "Too Many Requests",
-        hdrs=None,
-        fp=body,
-    )
-    monkeypatch.setattr(
-        "filo.telegram.urlopen",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(error),
-    )
+def test_bot_falls_back_when_can_stop_rejected_with_http_400() -> None:
+    payloads: list[dict[str, Any]] = []
 
-    with pytest.raises(TelegramError) as raised:
-        TelegramBot("token").get_me()
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        if payload.get("can_stop"):
+            return httpx2.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error_code": 400,
+                    "description": "Bad Request: unknown field can_stop",
+                },
+            )
+        return httpx2.Response(200, json={"ok": True, "result": True})
+
+    with TelegramBot("token", transport=httpx2.MockTransport(handler)) as bot:
+        bot.send_rich_message_draft(42, 7, "**First**")
+        bot.send_rich_message_draft(42, 7, "**Second**")
+
+    assert payloads == [
+        {
+            "chat_id": 42,
+            "draft_id": 7,
+            "rich_message": {"markdown": "**First**"},
+            "can_stop": True,
+        },
+        {
+            "chat_id": 42,
+            "draft_id": 7,
+            "rich_message": {"markdown": "**First**"},
+        },
+        {
+            "chat_id": 42,
+            "draft_id": 7,
+            "rich_message": {"markdown": "**Second**"},
+        },
+    ]
+
+
+def test_bot_preserves_retry_after_from_telegram() -> None:
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            429,
+            json={
+                "ok": False,
+                "error_code": 429,
+                "description": "Too Many Requests",
+                "parameters": {"retry_after": 6},
+            },
+        )
+
+    with (
+        TelegramBot("token", transport=httpx2.MockTransport(handler)) as bot,
+        pytest.raises(TelegramError) as raised,
+    ):
+        bot.get_me()
 
     assert raised.value.error_code == 429
     assert raised.value.retry_after == 6
     assert not raised.value.fatal
+
+
+def test_bot_reuses_pooled_httpx2_client_sets_dynamic_user_agent_and_closes() -> None:
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        method = request.url.path.rsplit("/", 1)[-1]
+        if method == "getMe":
+            return httpx2.Response(200, json={"ok": True, "result": {"username": "filo_bot"}})
+        if method == "getUpdates":
+            return httpx2.Response(200, json={"ok": True, "result": []})
+        return httpx2.Response(200, json={"ok": True, "result": True})
+
+    bot = TelegramBot("12345:secret-token", transport=httpx2.MockTransport(handler))
+    client_before = bot._client
+    with bot:
+        assert bot.get_me() == {"username": "filo_bot"}
+        assert bot.get_updates(offset=10, timeout=5) == []
+        bot.send_message(42, "hello")
+        assert bot._client is client_before
+        assert not bot._client.is_closed
+
+    assert bot._client.is_closed
+    expected_ua = f"filo-cli/{metadata.version('filo-cli')}"
+    assert [req.headers.get("user-agent") for req in requests] == [expected_ua] * 3
+    updates_payload = json.loads(requests[1].content)
+    assert updates_payload["allowed_updates"] == ["message", "stopped_message_generation"]
+    with pytest.raises(TelegramError, match="closed"):
+        bot.get_me()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_code", "expected_fatal", "expected_retry"),
+    [
+        (
+            httpx2.ConnectError("failed https://api.telegram.org/botSUPER_SECRET_TOKEN/getMe"),
+            None,
+            False,
+            None,
+        ),
+        (
+            httpx2.ReadTimeout("timed out on https://api.telegram.org/botSUPER_SECRET_TOKEN/getMe"),
+            None,
+            False,
+            None,
+        ),
+        (
+            httpx2.RemoteProtocolError("incomplete read SUPER_SECRET_TOKEN"),
+            None,
+            False,
+            None,
+        ),
+        (
+            ssl.SSLError("TLS handshake failed SUPER_SECRET_TOKEN"),
+            None,
+            False,
+            None,
+        ),
+        (
+            ConnectionResetError(104, "reset SUPER_SECRET_TOKEN"),
+            None,
+            False,
+            None,
+        ),
+        (
+            httpx2.Response(200, content=b'{"ok": tr'),
+            None,
+            False,
+            None,
+        ),
+        (
+            httpx2.Response(
+                401,
+                json={
+                    "ok": False,
+                    "error_code": 401,
+                    "description": "Unauthorized for SUPER_SECRET_TOKEN",
+                },
+            ),
+            401,
+            True,
+            None,
+        ),
+        (
+            httpx2.Response(
+                404,
+                json={"ok": False, "error_code": 404, "description": "Not Found"},
+            ),
+            404,
+            True,
+            None,
+        ),
+        (
+            httpx2.Response(
+                400,
+                json={"ok": False, "error_code": 400, "description": "Bad Request"},
+            ),
+            400,
+            True,
+            None,
+        ),
+        (
+            httpx2.Response(
+                403,
+                json={"ok": False, "error_code": 403, "description": "Forbidden"},
+            ),
+            403,
+            True,
+            None,
+        ),
+        (
+            httpx2.Response(
+                408,
+                json={"ok": False, "error_code": 408, "description": "Request Timeout"},
+            ),
+            408,
+            False,
+            None,
+        ),
+        (
+            httpx2.Response(429, headers={"Retry-After": "9"}, content=b"Too Many Requests"),
+            429,
+            False,
+            9,
+        ),
+        (
+            httpx2.Response(
+                502,
+                json={"ok": False, "error_code": 502, "description": "Bad Gateway"},
+            ),
+            502,
+            False,
+            None,
+        ),
+    ],
+)
+def test_bot_wraps_errors_without_leaking_token(
+    outcome: BaseException | httpx2.Response,
+    expected_code: int | None,
+    expected_fatal: bool,
+    expected_retry: int | None,
+) -> None:
+    token = "SUPER_SECRET_TOKEN"
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    with (
+        TelegramBot(token, transport=httpx2.MockTransport(handler)) as bot,
+        pytest.raises(TelegramError) as raised,
+    ):
+        bot.get_me()
+
+    error = raised.value
+    assert token not in str(error)
+    assert token not in repr(error)
+    assert error.__cause__ is None
+    assert error.error_code == expected_code
+    assert error.fatal is expected_fatal
+    assert error.retry_after == expected_retry
 
 
 def test_channel_throttles_streamed_drafts_with_one_id(
@@ -776,3 +1023,469 @@ def test_recap_ignores_digits_that_are_not_decimal(tmp_path: Path) -> None:
 
     assert "Something went wrong" not in bot.messages[-1][1]
     assert store.load_app_state().telegram_update_offset == 2
+
+
+def test_safe_rich_markdown_allows_comparisons_and_rejects_html_tags() -> None:
+    assert _safe_rich_markdown("a <b and c > 0") is True
+    assert _safe_rich_markdown("x < 5 and y > 2") is True
+    assert _safe_rich_markdown("if x<y and z>0 then ok") is True
+    assert _safe_rich_markdown("**bold** and _italic_ with 2 <x< 5") is True
+
+    assert _safe_rich_markdown("<b>bold</b>") is False
+    assert _safe_rich_markdown("<script>") is False
+    assert _safe_rich_markdown('<a href="https://example.com">link</a>') is False
+    assert _safe_rich_markdown('<a href="x > y">link</a>') is False
+    assert _safe_rich_markdown("<img src=x onerror=alert(1)>") is False
+    assert _safe_rich_markdown("line<br/>break") is False
+    assert _safe_rich_markdown("<BR />") is False
+    assert _safe_rich_markdown("<tg-spoiler>secret</tg-spoiler>") is False
+    assert _safe_rich_markdown("</div>") is False
+    assert _safe_rich_markdown("<!-- hidden -->") is False
+    assert _safe_rich_markdown("![img](https://example.com/a.png)") is False
+
+
+def test_stopped_message_generation_advances_offset_without_unsupported_notice(
+    tmp_path: Path,
+) -> None:
+    bot = FakeBot()
+    session = FakeSession()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, session, store, 42)  # type: ignore[arg-type]
+
+    top_level = {
+        "update_id": 10,
+        "stopped_message_generation": {
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42},
+        },
+    }
+    service_message = {
+        "update_id": 11,
+        "message": {
+            "chat": {"id": 42, "type": "private"},
+            "from": {"id": 42},
+            "stopped_message_generation": {},
+        },
+    }
+
+    assert channel.process_update(top_level) is True
+    assert store.load_app_state().telegram_update_offset == 11
+    assert channel.process_update(service_message) is True
+    assert store.load_app_state().telegram_update_offset == 12
+    assert bot.messages == []
+    assert bot.rich_messages == []
+    assert session.received == []
+
+
+def test_burst_merges_consecutive_messages_within_5s_and_debounce_polls(tmp_path: Path) -> None:
+    bot = FakeBot(
+        [
+            [private_update(10, 42, "First thought", date=1_000)],
+            [private_update(11, 42, "Second thought", date=1_003)],
+            [private_update(12, 42, "Third thought", date=1_008)],
+            [],
+        ]
+    )
+    session = FakeSession()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, session, store, 42)  # type: ignore[arg-type]
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert session.received == ["First thought\n\nSecond thought\n\nThird thought"]
+    assert store.load_app_state().telegram_update_offset == 13
+    assert bot.poll_calls[:4] == [(None, 30), (11, 1), (12, 1), (13, 1)]
+    assert bot.closed is True
+
+
+def test_burst_does_not_merge_stale_backlog_more_than_5s_apart(tmp_path: Path) -> None:
+    bot = FakeBot(
+        [
+            [
+                private_update(10, 42, "Earlier message", date=1_000),
+                private_update(11, 42, "Later message", date=1_006),
+            ],
+            [],
+        ]
+    )
+    session = FakeSession()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, session, store, 42)  # type: ignore[arg-type]
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert session.received == ["Earlier message", "Later message"]
+    assert store.load_app_state().telegram_update_offset == 12
+
+
+def test_burst_does_not_merge_commands_consent_or_media_and_preserves_order(
+    tmp_path: Path,
+) -> None:
+    photo_update: dict[str, Any] = {
+        "update_id": 13,
+        "message": {
+            "from": {"id": 42},
+            "chat": {"id": 42, "type": "private"},
+            "date": 1_003,
+            "photo": [{"file_id": "opaque"}],
+        },
+    }
+    bot = FakeBot(
+        [
+            [
+                private_update(10, 42, "Part one", date=1_000),
+                private_update(11, 42, "Part two", date=1_001),
+                private_update(12, 42, "/status", date=1_002),
+                photo_update,
+                private_update(14, 42, "After photo", date=1_004),
+            ],
+            [],
+        ]
+    )
+    session = FakeSession()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, session, store, 42)  # type: ignore[arg-type]
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert session.received == ["Part one\n\nPart two", "After photo"]
+    assert any("STATUS" in text for _, text in bot.messages)
+    assert any("only read and archive text" in text for _, text in bot.messages)
+    assert store.load_app_state().telegram_update_offset == 15
+    # Only the initial batch poll and the debounce poll after "After photo" (plus final poll)
+    assert bot.poll_calls[:2] == [(None, 30), (15, 1)]
+
+
+def test_burst_does_not_merge_unconsented_messages(tmp_path: Path) -> None:
+    bot = FakeBot(
+        [
+            [
+                private_update(1, 42, "/consent I UNDERSTAND", date=1_000),
+                private_update(2, 42, "First message", date=1_001),
+            ],
+            [],
+        ]
+    )
+    session = FakeSession()
+    store = MemoryStore(tmp_path)
+    channel = TelegramChannel(bot, session, store, 42)  # type: ignore[arg-type]
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert store.load_app_state().telegram_consent_version == "alpha-5"
+    assert session.received == ["First message"]
+    assert store.load_app_state().telegram_update_offset == 3
+
+
+def test_burst_respects_message_limit_and_max_five_messages_without_losing_followup(
+    tmp_path: Path,
+) -> None:
+    long_a = "a" * 2_500
+    long_b = "b" * 2_000
+    bot = FakeBot(
+        [
+            [
+                private_update(1, 42, long_a, date=1_000),
+                private_update(2, 42, long_b, date=1_001),
+            ],
+            [
+                private_update(3, 42, "m1", date=2_000),
+                private_update(4, 42, "m2", date=2_001),
+                private_update(5, 42, "m3", date=2_002),
+                private_update(6, 42, "m4", date=2_003),
+                private_update(7, 42, "m5", date=2_004),
+                private_update(8, 42, "m6", date=2_005),
+            ],
+            [],
+        ]
+    )
+    session = FakeSession()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(
+        bot,
+        session,
+        store,
+        42,  # type: ignore[arg-type]
+        burst_debounce_seconds=0.0,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert session.received == [
+        long_a,
+        long_b,
+        "m1\n\nm2\n\nm3\n\nm4\n\nm5",
+        "m6",
+    ]
+    assert store.load_app_state().telegram_update_offset == 9
+
+
+def test_idle_loop_invokes_consolidate_expired_if_idle_and_survives_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class IdleSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.idle_calls = 0
+
+        def consolidate_expired_if_idle(self) -> bool:
+            self.idle_calls += 1
+            if self.idle_calls == 1:
+                raise RuntimeError("sensitive internal detail")
+            return True
+
+    bot = FakeBot([[], []])
+    session = IdleSession()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, session, store, 42)  # type: ignore[arg-type]
+
+    with pytest.raises(KeyboardInterrupt):
+        channel.run()
+
+    assert session.idle_calls == 2
+    output = capsys.readouterr().out
+    assert "Idle session consolidation error: RuntimeError" in output
+    assert "sensitive internal detail" not in output
+
+
+def test_typing_indicator_stops_once_streaming_draft_begins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("filo.telegram.TYPING_INTERVAL_SECONDS", 0.02)
+    first_typing = threading.Event()
+    typing_after_draft = 0
+    draft_sent = threading.Event()
+
+    class TrackingBot(FakeBot):
+        def send_typing(self, chat_id: int) -> None:
+            nonlocal typing_after_draft
+            super().send_typing(chat_id)
+            if draft_sent.is_set():
+                typing_after_draft += 1
+            first_typing.set()
+
+        def send_rich_message_draft(self, chat_id: int, draft_id: int, text: str) -> None:
+            super().send_rich_message_draft(chat_id, draft_id, text)
+            draft_sent.set()
+
+    class SlowStreamingSession(FakeSession):
+        def respond(
+            self, text: str, *, on_event: object | None = None, on_commit: object | None = None
+        ) -> ChatTurn:
+            assert on_event is not None
+            assert first_typing.wait(timeout=1.0)
+            on_event(TurnStreamEvent(TurnStreamKind.REPLY, "First chunk"))  # type: ignore[operator]
+            time.sleep(0.08)
+            on_event(TurnStreamEvent(TurnStreamKind.REPLY, "First chunk and more"))  # type: ignore[operator]
+            return _committed(ChatTurn("First chunk and more"), on_commit)
+
+    bot = TrackingBot()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, SlowStreamingSession(), store, 42)  # type: ignore[arg-type]
+
+    channel.process_update(private_update(1, 42, "Stream slowly"))
+
+    assert len(bot.typing) >= 1
+    assert typing_after_draft == 0
+    assert bot.rich_drafts
+
+
+def test_verbose_tool_trace_is_compacted_to_single_bounded_message(tmp_path: Path) -> None:
+    huge_payload = json.dumps({"items": [{"summary": "x" * 200} for _ in range(30)]}, indent=2)
+    raw_event = f"TOOL OUTPUT · retrieve_case_context · success\n{huge_payload}"
+
+    compacted = _format_tool_event(raw_event)
+
+    assert compacted.startswith("TOOL OUTPUT · retrieve_case_context · success\n")
+    assert len(compacted) <= TOOL_TRACE_LIMIT
+    assert "[truncated," in compacted
+
+    short_pretty = (
+        'TOOL INPUT · record_user_reports\n{\n  "reports": [\n    {"kind": "pattern"}\n  ]\n}'
+    )
+    assert (
+        _format_tool_event(short_pretty)
+        == 'TOOL INPUT · record_user_reports\n{"reports": [{"kind": "pattern"}]}'
+    )
+
+    bot = FakeBot()
+    store = _consented(MemoryStore(tmp_path))
+
+    class VerboseToolSession(FakeSession):
+        def respond(
+            self, text: str, *, on_event: object | None = None, on_commit: object | None = None
+        ) -> ChatTurn:
+            assert on_event is not None
+            on_event(TurnStreamEvent(TurnStreamKind.TOOL_OUTPUT, raw_event))  # type: ignore[operator]
+            on_event(TurnStreamEvent(TurnStreamKind.REPLY, "Done."))  # type: ignore[operator]
+            return _committed(ChatTurn("Done."), on_commit)
+
+    channel = TelegramChannel(bot, VerboseToolSession(), store, 42)  # type: ignore[arg-type]
+    channel.process_update(private_update(1, 42, "Look up history"))
+
+    assert len(bot.messages) == 1
+    assert len(bot.messages[0][1]) <= TOOL_TRACE_LIMIT
+    assert bot.messages[0][1].startswith("TOOL OUTPUT · retrieve_case_context · success\n")
+
+
+def test_interventions_command_renders_if_then_plan(tmp_path: Path) -> None:
+    bot = FakeBot()
+    store = _consented(MemoryStore(tmp_path))
+    active = store.start_session()
+    message_id = store.save_turn(active, "I will try calling on Monday", "Sounds good.", [])
+    store.create_intervention(
+        skill="behavioral-step",
+        description="Make one brief call",
+        state=InterventionState.AGREED,
+        linked_claim_ids=[],
+        evidence_message_id=message_id,
+        consent_quote="I will try calling on Monday",
+        evidence_text="I will try calling on Monday",
+        planned_for="Monday morning",
+        if_then_plan="If I hesitate at 9am, I will send a quick text first",
+        prediction="I will feel tense at first",
+    )
+    channel = TelegramChannel(bot, FakeSession(), store, 42)  # type: ignore[arg-type]
+
+    assert channel.process_update(private_update(1, 42, "/interventions")) is True
+
+    rendered = bot.messages[-1][1]
+    assert "Planned for: Monday morning" in rendered
+    assert "If-then plan: If I hesitate at 9am, I will send a quick text first" in rendered
+    assert "Prediction: I will feel tense at first" in rendered
+
+
+@pytest.mark.parametrize(
+    ("model_name", "locale", "error", "expected_fragment", "forbidden_fragment"),
+    [
+        (
+            "anthropic:claude-5",
+            "en-US",
+            ModelAuthenticationError("claude-5", "bad key"),
+            "Anthropic API key",
+            "ChatGPT",
+        ),
+        (
+            "openai:gpt-5",
+            "en-US",
+            ModelAuthenticationError("gpt-5", "bad key"),
+            "OpenAI API key",
+            "ChatGPT",
+        ),
+        (
+            "google-gla:gemini-2.5",
+            "en-US",
+            ModelAuthenticationError("gemini-2.5", "bad key"),
+            "Google API key",
+            "ChatGPT",
+        ),
+        (
+            "openrouter:meta/llama",
+            "en-US",
+            ModelAuthenticationError("meta/llama", "bad key"),
+            "OpenRouter API key",
+            "ChatGPT",
+        ),
+        (
+            "local:qwen3",
+            "en-US",
+            httpx2.ConnectError("refused"),
+            "FILO_LOCAL_BASE_URL",
+            "ChatGPT",
+        ),
+        (
+            "ollama:llama3",
+            "en-US",
+            httpx2.ConnectError("refused"),
+            "Ollama server",
+            "ChatGPT",
+        ),
+        (
+            "anthropic:claude-5",
+            "it-IT",
+            ModelAuthenticationError("claude-5", "bad key"),
+            "La chiave API di Anthropic",
+            "ChatGPT",
+        ),
+    ],
+)
+def test_model_failures_use_provider_and_locale_for_non_codex_models(
+    tmp_path: Path,
+    model_name: str,
+    locale: str,
+    error: Exception,
+    expected_fragment: str,
+    forbidden_fragment: str,
+) -> None:
+    class FailingProviderSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = model_name
+            self.locale = locale
+
+        def respond(
+            self, text: str, *, on_event: object | None = None, on_commit: object | None = None
+        ) -> ChatTurn:
+            raise error
+
+    bot = FakeBot()
+    store = _consented(MemoryStore(tmp_path))
+    channel = TelegramChannel(bot, FailingProviderSession(), store, 42)  # type: ignore[arg-type]
+
+    channel.process_update(private_update(1, 42, "Hello"))
+
+    notice = bot.messages[-1][1]
+    assert expected_fragment in notice
+    assert forbidden_fragment not in notice
+    assert "/crisis" in notice
+
+
+def test_model_failures_resolve_provider_from_model_objects_and_saved_local_default(
+    tmp_path: Path,
+) -> None:
+    class StubModel:
+        def __init__(self, system: str, model_name: str) -> None:
+            self.system = system
+            self.model_name = model_name
+
+    class FailingObjectSession(FakeSession):
+        def __init__(self, model: object, error: Exception) -> None:
+            super().__init__()
+            self.model = model
+            self._error = error
+
+        def respond(
+            self, text: str, *, on_event: object | None = None, on_commit: object | None = None
+        ) -> ChatTurn:
+            raise self._error
+
+    store = _consented(MemoryStore(tmp_path))
+    state = store.load_app_state()
+    state.default_model = "local:qwen3"
+    store.save_app_state(state)
+
+    bot = FakeBot()
+    local_channel = TelegramChannel(
+        bot,
+        FailingObjectSession(StubModel("openai", "qwen3"), httpx2.ConnectError("refused")),
+        store,
+        42,  # type: ignore[arg-type]
+    )
+    local_channel.process_update(private_update(1, 42, "Hi"))
+    assert "FILO_LOCAL_BASE_URL" in bot.messages[-1][1]
+
+    anthropic_channel = TelegramChannel(
+        bot,
+        FailingObjectSession(
+            StubModel("anthropic", "claude-5"), ModelAuthenticationError("claude-5", "bad key")
+        ),
+        store,
+        42,  # type: ignore[arg-type]
+    )
+    anthropic_channel.process_update(private_update(2, 42, "Hi"))
+    assert "Anthropic API key" in bot.messages[-1][1]
