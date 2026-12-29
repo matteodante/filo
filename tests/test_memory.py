@@ -1,5 +1,6 @@
 """Deterministic tests for the clean-break epistemic memory model."""
 
+import errno
 import os
 import sqlite3
 import subprocess
@@ -10,7 +11,9 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
-from filo._fs import atomic_write_bytes, atomic_write_text, restrict_owner_only
+from filo import _fs
+from filo import memory as memory_module
+from filo._fs import atomic_write_bytes, atomic_write_text, is_owner_only, restrict_owner_only
 from filo.memory import (
     AppState,
     CaseFormulation,
@@ -1066,3 +1069,143 @@ def test_concurrent_key_creation_is_race_free(tmp_path) -> None:
     assert len(keys) == 8
     assert len(set(keys)) == 1
     assert len(keys[0]) == 44
+
+
+def test_is_owner_only_and_restrict_owner_only_status_and_sddl_checks(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "secret.bin"
+    target.write_bytes(b"secret")
+    missing = tmp_path / "missing.bin"
+
+    assert is_owner_only(missing) is None
+    with pytest.raises(FileNotFoundError):
+        restrict_owner_only(missing)
+
+    if sys.platform == "win32":
+        # Default %TEMP% file inherits broad ACLs until restricted.
+        assert is_owner_only(target) is False
+        assert restrict_owner_only(target) is True
+        assert is_owner_only(target) is True
+        user_sid = _fs._current_user_sid()
+        assert user_sid is not None and user_sid.startswith("S-1-")
+        assert user_sid in _fs._win_owner_only_sddl()
+    else:
+        os.chmod(target, 0o644)
+        assert is_owner_only(target) is False
+        assert restrict_owner_only(target) is True
+        assert is_owner_only(target) is True
+
+    # Fallback SDDL uses OW when token SID lookup is unavailable.
+    monkeypatch.setattr(_fs, "_current_user_sid", lambda: None)
+    assert _fs._win_owner_only_sddl() == _fs._WIN_FALLBACK_OWNER_SDDL
+    monkeypatch.undo()
+
+    # Non-NTFS / unsupported FS errors return False instead of crashing.
+    if sys.platform == "win32":
+        monkeypatch.setattr(_fs, "_restrict_windows_ntfs", lambda _p: False)
+    else:
+
+        def unsupported(*_: object) -> None:
+            raise OSError(errno.EOPNOTSUPP, "unsupported")
+
+        monkeypatch.setattr(os, "chmod", unsupported)
+    assert restrict_owner_only(target) is False
+    monkeypatch.undo()
+
+    # Pure-Python SDDL DACL verification handles owner SID, OW, LA, and rejects broad/inherited.
+    sid = "S-1-5-21-100-200-1001"
+    assert _fs._sddl_is_owner_only(f"D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)", user_sid=sid)
+    assert _fs._sddl_is_owner_only(f"D:PAI(A;;FA;;;{sid})(A;;FA;;;SY)", user_sid=sid)
+    assert _fs._sddl_is_owner_only("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)", user_sid=sid)
+    assert _fs._sddl_is_owner_only("D:P(A;;FA;;;LA)(A;;FA;;;SY)", user_sid="S-1-5-21-100-200-500")
+    assert not _fs._sddl_is_owner_only("D:P(A;;FA;;;LA)(A;;FA;;;SY)", user_sid=sid)
+    assert not _fs._sddl_is_owner_only(f"D:AI(A;ID;FA;;;{sid})(A;ID;FA;;;SY)", user_sid=sid)
+    assert not _fs._sddl_is_owner_only(f"D:P(A;;FA;;;{sid})(A;;FR;;;WD)", user_sid=sid)
+    assert not _fs._sddl_is_owner_only("D:P(A;;FA;;;BA)(A;;FA;;;SY)", user_sid=sid)
+    assert not _fs._sddl_is_owner_only("D:P(A;;FA;;;SY)", user_sid=sid)
+    assert not _fs._sddl_is_owner_only("D:NO_ACCESS_CONTROL", user_sid=sid)
+
+
+def test_load_or_create_key_falls_back_on_einval_hardlink_error(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_hardlink(_src: object, _dst: object) -> None:
+        # Windows FAT32/exFAT maps WinError 1 / 50 to EINVAL.
+        raise OSError(errno.EINVAL, "Invalid function")
+
+    monkeypatch.setattr(os, "link", fail_hardlink)
+    store = MemoryStore(tmp_path / "fat32")
+    assert (store.directory / "memory.key").exists()
+    assert len((store.directory / "memory.key").read_bytes()) == 44
+    assert store.load_app_state() is not None
+
+
+def test_vacuum_uses_memory_temp_store_and_suppresses_locked_database_error(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    store.save_turn(session, "Temporary note to delete", "Noted.", [])
+
+    executed_sql: list[str] = []
+    real_connect = sqlite3.connect
+
+    class SpyConnection:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+            executed_sql.append(sql)
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def close(self) -> None:
+            self._inner.close()
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def spy_connect(*args: object, **kwargs: object) -> SpyConnection:
+        return SpyConnection(real_connect(*args, **kwargs))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memory_module.sqlite3, "connect", spy_connect)
+        store._vacuum()
+    assert "PRAGMA temp_store = MEMORY" in executed_sql
+    assert "VACUUM" in executed_sql
+
+    # Real reader lock: _vacuum() cannot acquire EXCLUSIVE lock and suppresses OperationalError.
+    locker = sqlite3.connect(store.database_path, autocommit=False)
+    try:
+        locker.execute("SELECT COUNT(*) FROM sessions").fetchone()
+        with monkeypatch.context() as patch:
+            patch.setattr(memory_module, "BUSY_TIMEOUT_SECONDS", 0.05)
+            store._vacuum()
+    finally:
+        locker.rollback()
+        locker.close()
+
+    # Post-commit VACUUM raising OperationalError (e.g. concurrent reader arriving after COMMIT
+    # or full disk) must NOT fail an already-committed delete_session or delete_all.
+    def fail_vacuum(*args: object, **kwargs: object) -> SpyConnection:
+        conn = real_connect(*args, **kwargs)
+
+        class LockingSpy(SpyConnection):
+            def execute(self, sql: str, *a: object, **kw: object) -> sqlite3.Cursor:
+                if sql.strip().upper() == "VACUUM":
+                    raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, *a, **kw)
+
+        return LockingSpy(conn)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memory_module.sqlite3, "connect", fail_vacuum)
+        assert store.delete_session(session.id) is True
+
+    s2 = store.start_session()
+    store.save_turn(s2, "Second temporary note", "Noted.", [])
+    with monkeypatch.context() as patch:
+        patch.setattr(memory_module.sqlite3, "connect", fail_vacuum)
+        store.delete_all()
+
+    assert store.list_sessions() == []

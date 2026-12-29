@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import errno
 import hashlib
 import hmac
 import json
@@ -116,8 +115,8 @@ MIN_LEXICAL_OVERLAP = 2
 RRF_K = 60
 BM25_K1 = 1.5
 BM25_B = 0.75
-BM25_MULTI_TERM_THRESHOLD = 1.8
-BM25_RARE_ENTITY_IDF = 2.0
+BM25_MULTI_TERM_FLOOR = 0.15
+BM25_RARE_ENTITY_IDF = 1.35
 MMR_LAMBDA = 0.75
 DEFAULT_EXCERPT_LIMIT = 8
 BROAD_EXCERPT_LIMIT = 12
@@ -706,11 +705,96 @@ class CaseContextResult(CaseContextEnvelope):
     pass
 
 
-class _ForgottenTopicsState(StrictModel):
-    """Encrypted tombstone record for forgotten topics and semantic round anchors."""
+class _ForgottenTopicEntry(StrictModel):
+    """One forgotten-topic tombstone bounded to records created at or before its request."""
 
     terms: list[str] = Field(default_factory=list)
     anchors: dict[str, list[str]] = Field(default_factory=dict)
+    before_message_id: int | None = None
+    before_at: str | None = None
+
+
+class _ForgottenTopicsState(StrictModel):
+    """Encrypted tombstone record for forgotten topics and semantic anchors."""
+
+    terms: list[str] = Field(default_factory=list)
+    anchors: dict[str, list[str]] = Field(default_factory=dict)
+    entries: list[_ForgottenTopicEntry] = Field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _ForgottenRule:
+    """Decoded forgotten-topic rule with optional message-ID and timestamp cutoff."""
+
+    terms: tuple[str, ...]
+    anchors: np.ndarray | None
+    before_message_id: int | None
+    before_at: str | None
+
+    def applies_to(
+        self,
+        *,
+        message_id: int | None = None,
+        timestamp: str | None = None,
+    ) -> bool:
+        if self.before_message_id is None and self.before_at is None:
+            return True
+        if self.before_message_id is not None and message_id is not None:
+            return message_id <= self.before_message_id
+        if self.before_at is not None and timestamp is not None:
+            return timestamp <= self.before_at
+        return True
+
+
+@dataclass(frozen=True)
+class _ForgottenFilter:
+    """Evaluates all recorded forgotten-topic tombstones respecting per-entry cutoffs."""
+
+    rules: tuple[_ForgottenRule, ...] = ()
+
+    @property
+    def active(self) -> bool:
+        return bool(self.rules)
+
+    @property
+    def has_anchors(self) -> bool:
+        return any(rule.anchors is not None for rule in self.rules)
+
+    def matches_terms(
+        self,
+        text: str,
+        *,
+        message_id: int | None = None,
+        timestamp: str | None = None,
+    ) -> bool:
+        if not text:
+            return False
+        return any(
+            rule.terms
+            and rule.applies_to(message_id=message_id, timestamp=timestamp)
+            and _matches_any_term(rule.terms, text)
+            for rule in self.rules
+        )
+
+    def applicable_anchors(
+        self,
+        *,
+        message_id: int | None = None,
+        timestamp: str | None = None,
+    ) -> np.ndarray | None:
+        matrices = [
+            rule.anchors
+            for rule in self.rules
+            if rule.anchors is not None
+            and rule.applies_to(message_id=message_id, timestamp=timestamp)
+        ]
+        if not matrices:
+            return None
+        if len(matrices) == 1:
+            return matrices[0]
+        dim = matrices[0].shape[1]
+        aligned = [mat for mat in matrices if mat.shape[1] == dim]
+        return np.vstack(aligned) if aligned else None
 
 
 class MemoryError(RuntimeError):
@@ -926,6 +1010,7 @@ class MemoryStore:
         # text of recently used rounds, which never change once written. Everything is rebuilt
         # from encrypted SQLite on demand and pruned when its source rows disappear.
         self._cache_lock = threading.Lock()
+        self._cache_generation = 0
         self._vector_tables: dict[str, _VectorTable] = {}
         self._round_cache: OrderedDict[int, _Round] = OrderedDict()
         self._round_token_index = _TokenIndex()
@@ -1245,30 +1330,47 @@ class MemoryStore:
                 ),
             )
 
-    def _keep_stored(self, database: sqlite3.Connection, session: SessionRecord) -> None:
+    def _keep_stored(
+        self,
+        database: sqlite3.Connection,
+        session: SessionRecord,
+        *,
+        preserve_reflection: bool = False,
+    ) -> bool:
         """Carry over what another process stored since this session was read.
 
         A turn or a consolidation writes back the session it read earlier. Without this, a
-        forget landing in between would be undone and its story summarized after all, and a
-        stale turn would reopen a session another process closed, dropping its reflection.
+        forget landing in between would be undone and its story summarized after all, a stale
+        turn would reopen a session another process closed, and an empty/deferred close would
+        wipe an already-committed reflection. Returns ``True`` if a committed stored reflection
+        was preserved over an empty close.
         """
         row = database.execute(
             "SELECT payload FROM sessions WHERE id = ?", (session.id,)
         ).fetchone()
         if row is None:
-            return
+            return False
         stored = self._decrypt_model(row[0], SessionRecord, aad=_aad("sessions", session.id))
         if stored.reflection_withheld:
             session.reflection_withheld = True
-        if stored.ended_at and not session.ended_at:
+        preserved_reflection = (
+            preserve_reflection
+            and bool(stored.ended_at)
+            and _has_session_reflection(stored)
+            and not session.summary
+        )
+        if stored.ended_at and (not session.ended_at or preserved_reflection):
             for field_name in (
                 "ended_at",
+                "last_activity_at",
                 "end_reason",
                 "consolidation_error",
                 "summary",
                 *SESSION_REFLECTION_LIST_FIELDS,
             ):
                 setattr(session, field_name, getattr(stored, field_name))
+            return preserved_reflection
+        return False
 
     def close_session(
         self,
@@ -1314,10 +1416,9 @@ class MemoryStore:
         session.consolidation_error = consolidation_error
         session.end_reason = end_reason
         with self.transaction(), self._connect() as database:
-            self._keep_stored(database, session)
-            if (
-                session.reflection_withheld
-                or set(summarized_round_ids) & self._excluded_round_ids()
+            preserved = self._keep_stored(database, session, preserve_reflection=True)
+            if session.reflection_withheld or (
+                not preserved and bool(set(summarized_round_ids) & self._excluded_round_ids())
             ):
                 _clear_session_reflection(session)
             self.save_session(session)
@@ -1774,15 +1875,20 @@ class MemoryStore:
             for wording in sorted({old, *superseded_quotes}, key=len, reverse=True):
                 self._invalidate_derived_text(wording, replacement)
             # A later round that repeats the superseded wording would bring it straight back as an
-            # excerpt, although it is not the claim's evidence.
+            # excerpt, although it is not the claim's evidence. Exclude the correcting turn itself
+            # so negating the old wording does not suppress the user's correction.
             self._forget_rounds(
-                self._rounds_carrying([old, *superseded_quotes])
+                self._rounds_carrying(
+                    [old, *superseded_quotes], exclude_round_ids={evidence_message_id}
+                )
                 | {
                     reference.message_id
                     for reference in item.evidence
                     if reference.relation is EvidenceRelation.SUPPORTS
+                    and reference.message_id != evidence_message_id
                 }
             )
+            self._bump_cache_generation(clear_queries=True)
             self._clear_pending_hypothesis(item.id)
             return item
 
@@ -1871,7 +1977,13 @@ class MemoryStore:
             self._discard_telegram_output()
             return self._forget_claim(self._get_claim(item_id), now)
 
-    def _forget_claim(self, item: MemoryItem, now: datetime | None) -> MemoryItem:
+    def _forget_claim(
+        self,
+        item: MemoryItem,
+        now: datetime | None,
+        *,
+        exclude_round_ids: set[int] | frozenset[int] = frozenset(),
+    ) -> MemoryItem:
         item.lifecycle = ClaimLifecycle.ARCHIVED
         item.conflict_ids = []
         item.last_seen_at = _iso(now)
@@ -1885,10 +1997,13 @@ class MemoryStore:
         wordings = {item.content, *(ref.quote for ref in item.evidence if ref.quote)}
         for wording in sorted(wordings, key=len, reverse=True):
             self._invalidate_derived_text(wording, "", forgotten_id=item.id)
-        self._forget_rounds(
-            {reference.message_id for reference in item.evidence} | self._rounds_carrying(wordings)
-        )
+        rounds_to_forget = (
+            {reference.message_id for reference in item.evidence}
+            | self._rounds_carrying(wordings, exclude_round_ids=exclude_round_ids)
+        ) - set(exclude_round_ids)
+        self._forget_rounds(rounds_to_forget)
         self._forget_choices_and_preferences(wordings)
+        self._bump_cache_generation(clear_queries=True)
         self._clear_pending_hypothesis(item.id)
         return item
 
@@ -2077,12 +2192,17 @@ class MemoryStore:
             # Not counted as a discard: this turn's own reply is queued after it and must not be
             # mistaken for a view rendered before a deletion.
             self._discard_telegram_output(count=False)
+            exclude = frozenset({evidence_message_id}) if keep_request_round else frozenset()
             term_rounds = (
                 self._rounds_matching_terms(cleaned_terms, before_id=evidence_message_id)
                 if cleaned_terms
                 else set()
             )
-            rounds = self._rounds_carrying(wordings) | set(explicit_round_ids) | term_rounds
+            rounds = (
+                self._rounds_carrying(wordings, exclude_round_ids=exclude)
+                | set(explicit_round_ids)
+                | term_rounds
+            )
             if not keep_request_round:
                 rounds.add(evidence_message_id)
             else:
@@ -2092,25 +2212,20 @@ class MemoryStore:
                 for item in self.list_claims()
                 if self._claim_matches_forget(item, wordings, cleaned_terms, rounds)
             ]
-            # Anchor texts for semantic defense-in-depth (collected before suppressing rounds).
+            # Anchor texts for semantic defense-in-depth: embed only the forgotten wordings and
+            # topic terms (not full multi-topic user messages), bounded to records at or before
+            # this request so voluntary future revisits are not silently hidden.
             if not keep_request_round:
-                anchor_round_refs = [
-                    prior_refs[rid] for rid in sorted(rounds) if rid in prior_refs
-                ][:5]
                 anchor_texts: list[str] = [*wordings, *cleaned_terms]
-                for item in self._decrypt_rounds(anchor_round_refs):
-                    if item.user:
-                        anchor_texts.append(item.user)
-                self._record_forgotten_topics(cleaned_terms, anchor_texts)
-            for item in forgotten:
-                self._forget_claim(item, now)
-            for wording in sorted(wordings, key=len, reverse=True):
-                self._invalidate_derived_text(wording, "")
-            if cleaned_terms:
-                self._invalidate_derived_terms(cleaned_terms)
-                self._forget_choices_and_preferences_by_terms(cleaned_terms)
-            self._forget_choices_and_preferences(wordings)
-            affected_sessions = self._forget_rounds(rounds)
+                self._record_forgotten_topics(
+                    cleaned_terms,
+                    anchor_texts,
+                    before_message_id=evidence_message_id,
+                    before_at=self._message_time(evidence_message_id) or _iso(now),
+                )
+            # Identify and clear sessions whose reflection mentions any forgotten topic term BEFORE
+            # derived-text invalidation strips the matching snippets from summaries.
+            term_matched_sessions: set[str] = set()
             if cleaned_terms:
                 for session in self.list_sessions():
                     session_text = " ".join([session.summary, *_reflection_values(session)])
@@ -2121,7 +2236,17 @@ class MemoryStore:
                         else:
                             session.reflection_withheld = True
                         self.save_session(session)
-                        affected_sessions.add(session.id)
+                        term_matched_sessions.add(session.id)
+            for item in forgotten:
+                self._forget_claim(item, now, exclude_round_ids=exclude)
+            for wording in sorted(wordings, key=len, reverse=True):
+                self._invalidate_derived_text(wording, "")
+            if cleaned_terms:
+                self._invalidate_derived_terms(cleaned_terms)
+                self._forget_choices_and_preferences_by_terms(cleaned_terms)
+            self._forget_choices_and_preferences(wordings)
+            affected_sessions = self._forget_rounds(rounds) | term_matched_sessions
+            self._bump_cache_generation(clear_queries=True)
         return {
             "rounds": len(rounds),
             "claims": [item.id for item in forgotten],
@@ -2172,16 +2297,41 @@ class MemoryStore:
             else _ForgottenTopicsState.model_validate_json(payload)
         )
 
-    def _record_forgotten_topics(self, terms: Sequence[str], anchor_texts: Sequence[str]) -> None:
+    def _record_forgotten_topics(
+        self,
+        terms: Sequence[str],
+        anchor_texts: Sequence[str],
+        *,
+        before_message_id: int | None = None,
+        before_at: str | None = None,
+    ) -> None:
         state = self._load_forgotten_topics()
         changed = False
+        if not state.entries and (state.terms or state.anchors):
+            # Preserve pre-cutoff legacy tombstones as unbounded entries before appending new ones.
+            state.entries.append(
+                _ForgottenTopicEntry(
+                    terms=list(state.terms),
+                    anchors={model: list(values) for model, values in state.anchors.items()},
+                    before_message_id=None,
+                    before_at=None,
+                )
+            )
+            changed = True
         existing_folded = {term.casefold() for term in state.terms}
+        entry_terms: list[str] = []
+        entry_terms_folded: set[str] = set()
         for term in terms:
-            if term.casefold() not in existing_folded:
+            folded = term.casefold()
+            if folded not in entry_terms_folded:
+                entry_terms.append(term)
+                entry_terms_folded.add(folded)
+            if folded not in existing_folded:
                 state.terms.append(term)
-                existing_folded.add(term.casefold())
+                existing_folded.add(folded)
                 changed = True
         unique_anchors = list(dict.fromkeys(_normalized(text) for text in anchor_texts if text))
+        entry_anchors: dict[str, list[str]] = {}
         if unique_anchors and self._embedder is not None and self._embedding_model:
             try:
                 embeddings = self._embedder.embed_documents_sync(unique_anchors).embeddings
@@ -2189,26 +2339,39 @@ class MemoryStore:
                 embeddings = []
             model_anchors = state.anchors.setdefault(self._embedding_model, [])
             existing_b64 = set(model_anchors)
+            encoded_for_entry: list[str] = []
             for vector in embeddings:
                 unit = _unit(vector)
                 if unit is None:
                     continue
                 encoded = base64.b64encode(unit.astype("<f2").tobytes()).decode("ascii")
+                if encoded not in encoded_for_entry:
+                    encoded_for_entry.append(encoded)
                 if encoded not in existing_b64:
                     model_anchors.append(encoded)
                     existing_b64.add(encoded)
                     changed = True
+            if encoded_for_entry:
+                entry_anchors[self._embedding_model] = encoded_for_entry
+        if entry_terms or entry_anchors:
+            state.entries.append(
+                _ForgottenTopicEntry(
+                    terms=entry_terms,
+                    anchors=entry_anchors,
+                    before_message_id=before_message_id,
+                    before_at=before_at,
+                )
+            )
+            changed = True
         if changed:
             self._write_state("forgotten_topics", state.model_dump_json().encode())
 
-    def _forgotten_filter(self) -> tuple[list[str], np.ndarray | None]:
-        state = self._load_forgotten_topics()
-        terms = state.terms
+    def _decode_anchor_matrix(self, anchors_by_model: dict[str, list[str]]) -> np.ndarray | None:
         if not self._embedding_model:
-            return terms, None
-        encoded_list = state.anchors.get(self._embedding_model, [])
+            return None
+        encoded_list = anchors_by_model.get(self._embedding_model, [])
         if not encoded_list:
-            return terms, None
+            return None
         vectors: list[np.ndarray] = []
         for encoded in encoded_list:
             with suppress(Exception):
@@ -2217,12 +2380,39 @@ class MemoryStore:
                 if unit is not None:
                     vectors.append(unit)
         if not vectors:
-            return terms, None
+            return None
         dim = vectors[0].size
         aligned = [vec for vec in vectors if vec.size == dim]
         if not aligned:
-            return terms, None
-        return terms, np.vstack(aligned).astype(np.float32)
+            return None
+        return np.vstack(aligned).astype(np.float32)
+
+    def _forgotten_filter(self) -> _ForgottenFilter:
+        state = self._load_forgotten_topics()
+        entries = list(state.entries)
+        if not entries and (state.terms or state.anchors):
+            entries = [
+                _ForgottenTopicEntry(
+                    terms=list(state.terms),
+                    anchors=state.anchors,
+                    before_message_id=None,
+                    before_at=None,
+                )
+            ]
+        rules: list[_ForgottenRule] = []
+        for entry in entries:
+            matrix = self._decode_anchor_matrix(entry.anchors)
+            if not entry.terms and matrix is None:
+                continue
+            rules.append(
+                _ForgottenRule(
+                    terms=tuple(entry.terms),
+                    anchors=matrix,
+                    before_message_id=entry.before_message_id,
+                    before_at=entry.before_at,
+                )
+            )
+        return _ForgottenFilter(rules=tuple(rules))
 
     def _forget_choices_and_preferences_by_terms(self, terms: Sequence[str]) -> None:
         def matched(*texts: str | None) -> bool:
@@ -2649,17 +2839,22 @@ class MemoryStore:
         # One query embedding serves every entity type in this retrieval.
         query_vector = self._query_vector(query)
         query_entities = _named_tokens(query)
-        forgotten_terms, forgotten_anchors = self._forgotten_filter()
+        forgotten = self._forgotten_filter()
 
         claims = self.list_claims()
         claim_texts = {item.id: " ".join([item.content, *item.aliases]) for item in claims}
-        semantic_scores = self._semantic_text_scores(
+        claim_hashes = {
+            entity_id: self._content_hash(text) for entity_id, text in claim_texts.items()
+        }
+        semantic_scores = self._semantic_scores(
             query_vector,
             "claim",
-            claim_texts,
+            claim_hashes,
+            lambda ids: {entity_id: claim_texts[entity_id] for entity_id in ids},
             allow_index_write=allow_index_write,
         )
-        claim_anchor_sims = self._anchor_similarities("claim", forgotten_anchors)
+        if query_vector is None and forgotten.has_anchors:
+            self._load_indexed_vectors("claim", claim_hashes)
         app_state = self.load_app_state()
         pending_hypothesis_id = app_state.pending_hypothesis_id
         formulation = self.load_formulation()
@@ -2675,12 +2870,9 @@ class MemoryStore:
 
         visible_claims: list[MemoryItem] = []
         for item in claims:
-            full_text = " ".join(
-                [item.content, *item.aliases, *(ref.quote or "" for ref in item.evidence)]
-            )
-            if forgotten_terms and _matches_any_term(forgotten_terms, full_text):
-                continue
-            if claim_anchor_sims.get(item.id, 0.0) >= FORGOTTEN_ANCHOR_CEILING:
+            if forgotten.active and self._is_claim_forgotten(
+                item, claim_texts[item.id], claim_hashes[item.id], forgotten
+            ):
                 continue
             pinned = item.id == pending_hypothesis_id or bool(item.conflict_ids)
             if (
@@ -2834,10 +3026,36 @@ class MemoryStore:
         prior_cutoff = follow_up_before or (
             active_session.started_at if active_session is not None else None
         )
+        all_active_interventions = self.list_interventions(active_only=True)
+        intervention_texts = {
+            item.id: _intervention_text(item) for item in all_active_interventions
+        }
+        intervention_hashes = {
+            entity_id: self._content_hash(text) for entity_id, text in intervention_texts.items()
+        }
+        intervention_scores = self._semantic_scores(
+            query_vector,
+            "intervention",
+            intervention_hashes,
+            lambda ids: {entity_id: intervention_texts[entity_id] for entity_id in ids},
+            allow_index_write=allow_index_write,
+        )
+        if query_vector is None and forgotten.has_anchors:
+            self._load_indexed_vectors("intervention", intervention_hashes)
+        visible_interventions = [
+            item
+            for item in all_active_interventions
+            if not (
+                forgotten.active
+                and self._is_intervention_forgotten(
+                    item, intervention_texts[item.id], intervention_hashes[item.id], forgotten
+                )
+            )
+        ]
         unreviewed_prior_agreed = (
             [
                 item.id
-                for item in self.list_interventions(active_only=True)
+                for item in visible_interventions
                 if item.state is InterventionState.AGREED
                 and not item.outcome
                 and item.updated_at < prior_cutoff
@@ -2853,13 +3071,18 @@ class MemoryStore:
             allow_index_write=allow_index_write,
             pinned=set(unreviewed_prior_agreed),
             query_entities=query_entities,
+            forgotten=forgotten,
+            items=visible_interventions,
+            scores=intervention_scores,
             now=current,
         )
         interventions.sort(
             key=lambda item: (item.id not in follow_up_due, item.id not in unreviewed_prior_agreed)
         )
         session_limit = BROAD_SESSION_LIMIT if broad else DEFAULT_SESSION_LIMIT
-        excerpt_limit = BROAD_EXCERPT_LIMIT if broad else DEFAULT_EXCERPT_LIMIT
+        excerpt_limit = (
+            BROAD_EXCERPT_LIMIT if (broad or session_id is not None) else DEFAULT_EXCERPT_LIMIT
+        )
         latest, sessions = self._relevant_sessions(
             query,
             query_vector,
@@ -2868,8 +3091,7 @@ class MemoryStore:
             until_dt=until_dt,
             session_id=session_id,
             query_entities=query_entities,
-            forgotten_terms=forgotten_terms,
-            forgotten_anchors=forgotten_anchors,
+            forgotten=forgotten,
             now=current,
         )
         excerpts = self._relevant_excerpts(
@@ -2883,8 +3105,7 @@ class MemoryStore:
             broad=broad,
             limit=excerpt_limit,
             query_entities=query_entities,
-            forgotten_terms=forgotten_terms,
-            forgotten_anchors=forgotten_anchors,
+            forgotten=forgotten,
             now=current,
         )
         support_choices = self._relevant_support_choices(
@@ -2892,20 +3113,31 @@ class MemoryStore:
             query_vector,
             allow_index_write=allow_index_write,
             query_entities=query_entities,
-            forgotten_terms=forgotten_terms,
+            forgotten=forgotten,
             now=current,
         )
-        preferences = [
-            item
-            for item in self.list_process_preferences()
-            if not (forgotten_terms and _matches_any_term(forgotten_terms, item.content))
-        ]
-        preference_scores = self._semantic_text_scores(
+        raw_preferences = self.list_process_preferences()
+        pref_texts = {item.id: item.content for item in raw_preferences}
+        pref_hashes = {
+            entity_id: self._content_hash(text) for entity_id, text in pref_texts.items()
+        }
+        preference_scores = self._semantic_scores(
             query_vector,
             "preference",
-            {item.id: item.content for item in preferences},
+            pref_hashes,
+            lambda ids: {entity_id: pref_texts[entity_id] for entity_id in ids},
             allow_index_write=allow_index_write,
         )
+        if query_vector is None and forgotten.has_anchors:
+            self._load_indexed_vectors("preference", pref_hashes)
+        preferences = [
+            item
+            for item in raw_preferences
+            if not (
+                forgotten.active
+                and self._is_preference_forgotten(item, pref_hashes[item.id], forgotten)
+            )
+        ]
         pref_bm25, _, _, _ = _bm25_scores(
             query, {item.id: _token_list(item.content) for item in preferences}
         )
@@ -2959,18 +3191,30 @@ class MemoryStore:
         *,
         allow_index_write: bool,
         query_entities: set[str] | None = None,
-        forgotten_terms: Sequence[str] = (),
+        forgotten: _ForgottenFilter | None = None,
         now: datetime | None = None,
     ) -> list[ContextSupportChoice]:
+        active_filter = forgotten or _ForgottenFilter()
+        raw_items = self.list_support_choices()
+        texts = {item.id: _support_text(item) for item in raw_items}
+        hashes = {entity_id: self._content_hash(text) for entity_id, text in texts.items()}
+        scores = self._semantic_scores(
+            query_vector,
+            "support",
+            hashes,
+            lambda ids: {entity_id: texts[entity_id] for entity_id in ids},
+            allow_index_write=allow_index_write,
+        )
+        if query_vector is None and active_filter.has_anchors:
+            self._load_indexed_vectors("support", hashes)
         items = [
             item
-            for item in self.list_support_choices()
-            if not (forgotten_terms and _matches_any_term(forgotten_terms, _support_text(item)))
+            for item in raw_items
+            if not (
+                active_filter.active
+                and self._is_support_forgotten(item, texts[item.id], hashes[item.id], active_filter)
+            )
         ]
-        texts = {item.id: _support_text(item) for item in items}
-        scores = self._semantic_text_scores(
-            query_vector, "support", texts, allow_index_write=allow_index_write
-        )
         bm25, matched, dfs, total = _bm25_scores(
             query, {item.id: _token_list(texts[item.id]) for item in items}
         )
@@ -3010,13 +3254,42 @@ class MemoryStore:
         allow_index_write: bool,
         pinned: set[str] | None = None,
         query_entities: set[str] | None = None,
+        forgotten: _ForgottenFilter | None = None,
+        items: list[InterventionRecord] | None = None,
+        scores: dict[str, float] | None = None,
         now: datetime | None = None,
     ) -> list[ContextIntervention]:
-        items = self.list_interventions(active_only=True)
-        texts = {item.id: _intervention_text(item) for item in items}
-        scores = self._semantic_text_scores(
-            query_vector, "intervention", texts, allow_index_write=allow_index_write
-        )
+        active_filter = forgotten or _ForgottenFilter()
+        if items is None:
+            raw_items = self.list_interventions(active_only=True)
+            texts = {item.id: _intervention_text(item) for item in raw_items}
+            hashes = {entity_id: self._content_hash(text) for entity_id, text in texts.items()}
+            if scores is None:
+                scores = self._semantic_scores(
+                    query_vector,
+                    "intervention",
+                    hashes,
+                    lambda ids: {entity_id: texts[entity_id] for entity_id in ids},
+                    allow_index_write=allow_index_write,
+                )
+            if query_vector is None and active_filter.has_anchors:
+                self._load_indexed_vectors("intervention", hashes)
+            items = [
+                item
+                for item in raw_items
+                if not (
+                    active_filter.active
+                    and self._is_intervention_forgotten(
+                        item, texts[item.id], hashes[item.id], active_filter
+                    )
+                )
+            ]
+        else:
+            texts = {item.id: _intervention_text(item) for item in items}
+            if scores is None:
+                scores = self._semantic_text_scores(
+                    query_vector, "intervention", texts, allow_index_write=allow_index_write
+                )
         bm25, matched, dfs, total = _bm25_scores(
             query, {item.id: _token_list(texts[item.id]) for item in items}
         )
@@ -3037,7 +3310,8 @@ class MemoryStore:
             now=now or _now(),
         )
         pinned_ids = pinned or set()
-        items.sort(
+        items = sorted(
+            items,
             key=lambda item: (
                 item.id == pending_id,
                 item.id in pinned_ids,
@@ -3082,8 +3356,7 @@ class MemoryStore:
         until_dt: datetime | None = None,
         session_id: str | None = None,
         query_entities: set[str] | None = None,
-        forgotten_terms: Sequence[str] = (),
-        forgotten_anchors: np.ndarray | None = None,
+        forgotten: _ForgottenFilter | None = None,
         now: datetime | None = None,
     ) -> tuple[ContextSession | None, list[ContextSession]]:
         """Return the most recent closed session, always, and the relevant earlier ones.
@@ -3091,21 +3364,34 @@ class MemoryStore:
         Recency and relevance are separate questions: the long-gap check and "last time" both
         need the session that actually came last, whatever the current message is about.
         """
+        active_filter = forgotten or _ForgottenFilter()
         closed = [item for item in self.list_sessions() if item.ended_at]
         latest = max(closed, key=lambda item: item.ended_at or "", default=None)
         all_texts = {item.id: _session_text(item) for item in closed}
-        scores = self._semantic_text_scores(
+        all_hashes = {entity_id: self._content_hash(text) for entity_id, text in all_texts.items()}
+        earlier_hashes = {item.id: all_hashes[item.id] for item in closed if item is not latest}
+        scores = self._semantic_scores(
             query_vector,
             "session",
-            {item.id: all_texts[item.id] for item in closed if item is not latest},
+            earlier_hashes,
+            lambda ids: {entity_id: all_texts[entity_id] for entity_id in ids},
             allow_index_write=allow_index_write,
         )
-        session_anchor_sims = self._anchor_similarities("session", forgotten_anchors)
+        if query_vector is None and active_filter.has_anchors:
+            self._load_indexed_vectors("session", all_hashes)
+        session_max_ids = self._session_max_message_ids() if active_filter.active else {}
+        forgotten_cache: dict[str, bool] = {}
 
         def _is_forgotten_session(item: SessionRecord) -> bool:
-            if forgotten_terms and _matches_any_term(forgotten_terms, all_texts[item.id]):
-                return True
-            return session_anchor_sims.get(item.id, 0.0) >= FORGOTTEN_ANCHOR_CEILING
+            if not active_filter.active:
+                return False
+            cached = forgotten_cache.get(item.id)
+            if cached is None:
+                cached = self._is_session_forgotten(
+                    item, all_texts[item.id], all_hashes[item.id], session_max_ids, active_filter
+                )
+                forgotten_cache[item.id] = cached
+            return cached
 
         latest_context: ContextSession | None = None
         if latest is not None:
@@ -3172,6 +3458,7 @@ class MemoryStore:
     def _sync_round_token_index(self, refs: dict[int, _RoundRef]) -> None:
         """Keep the in-RAM inverted BM25 token index aligned with active (non-excluded) rounds."""
         with self._cache_lock:
+            generation = self._cache_generation
             stale = [
                 round_id
                 for round_id, ts in list(self._round_token_index.doc_timestamps.items())
@@ -3188,20 +3475,232 @@ class MemoryStore:
             return
         decrypted = list(self._decrypt_rounds(missing))
         with self._cache_lock:
+            if self._cache_generation != generation:
+                return
             for item in decrypted:
                 if item.id in refs and refs[item.id].created_at == item.created_at:
                     self._round_token_index.put(item.id, item.created_at, _token_list(item.text))
 
-    def _anchor_similarities(
-        self, entity_type: str, anchors: np.ndarray | None
-    ) -> dict[str, float]:
+    def _session_max_message_ids(self) -> dict[str, int]:
+        with self._connect() as database:
+            rows = database.execute(
+                "SELECT session_id, MAX(id) FROM messages GROUP BY session_id"
+            ).fetchall()
+        return {str(session_id): int(max_id) for session_id, max_id in rows if max_id is not None}
+
+    def _entity_exceeds_anchors(
+        self,
+        entity_type: str,
+        entity_id: str,
+        text: str,
+        content_hash: str,
+        anchors: np.ndarray | None,
+        *,
+        extra_texts: Sequence[str] = (),
+    ) -> bool:
         if anchors is None:
-            return {}
+            return False
+        vec: np.ndarray | None = None
         with self._cache_lock:
             table = self._vector_tables.get(entity_type)
-            if table is None:
-                return {}
-            return table.max_similarity(anchors)
+            if table is not None and table.hashes.get(entity_id) == content_hash:
+                vec = table.vector(entity_id)
+        if vec is not None and vec.size == anchors.shape[1]:
+            if float((anchors @ vec).max()) >= FORGOTTEN_ANCHOR_CEILING:
+                return True
+        elif text.strip() and self._exceeds_forgotten_anchors(text, anchors):
+            return True
+        for extra in extra_texts:
+            if extra.strip() and self._exceeds_forgotten_anchors(extra, anchors):
+                return True
+        return False
+
+    def _is_claim_forgotten(
+        self,
+        item: MemoryItem,
+        claim_text: str,
+        claim_hash: str,
+        forgotten: _ForgottenFilter,
+    ) -> bool:
+        message_id = max((ref.message_id for ref in item.evidence), default=None)
+        full_text = " ".join(
+            [item.content, *item.aliases, *(ref.quote or "" for ref in item.evidence)]
+        )
+        if forgotten.matches_terms(full_text, message_id=message_id, timestamp=item.last_seen_at):
+            return True
+        anchors = forgotten.applicable_anchors(message_id=message_id, timestamp=item.last_seen_at)
+        if anchors is None:
+            return False
+        folded_main = _normalized(claim_text).casefold()
+        extra_quotes = list(
+            dict.fromkeys(
+                ref.quote
+                for ref in item.evidence
+                if ref.quote and _normalized(ref.quote).casefold() != folded_main
+            )
+        )
+        return self._entity_exceeds_anchors(
+            "claim",
+            item.id,
+            claim_text,
+            claim_hash,
+            anchors,
+            extra_texts=extra_quotes,
+        )
+
+    def _is_session_forgotten(
+        self,
+        item: SessionRecord,
+        session_text: str,
+        session_hash: str,
+        session_max_ids: dict[str, int],
+        forgotten: _ForgottenFilter,
+    ) -> bool:
+        if not session_text.strip():
+            return False
+        message_id = session_max_ids.get(item.id)
+        timestamp = item.ended_at or item.last_activity_at
+        if forgotten.matches_terms(session_text, message_id=message_id, timestamp=timestamp):
+            return True
+        anchors = forgotten.applicable_anchors(message_id=message_id, timestamp=timestamp)
+        return self._entity_exceeds_anchors("session", item.id, session_text, session_hash, anchors)
+
+    def _is_intervention_forgotten(
+        self,
+        item: InterventionRecord,
+        intervention_text: str,
+        intervention_hash: str,
+        forgotten: _ForgottenFilter,
+    ) -> bool:
+        message_id = max(item.evidence_message_ids, default=None)
+        consent_quote = item.consent_evidence.quote if item.consent_evidence else None
+        full_text = " ".join(part for part in (intervention_text, consent_quote) if part)
+        if forgotten.matches_terms(full_text, message_id=message_id, timestamp=item.updated_at):
+            return True
+        anchors = forgotten.applicable_anchors(message_id=message_id, timestamp=item.updated_at)
+        extra = (
+            [consent_quote]
+            if consent_quote
+            and _normalized(consent_quote).casefold() != _normalized(intervention_text).casefold()
+            else ()
+        )
+        return self._entity_exceeds_anchors(
+            "intervention",
+            item.id,
+            intervention_text,
+            intervention_hash,
+            anchors,
+            extra_texts=extra,
+        )
+
+    def _is_preference_forgotten(
+        self,
+        item: ProcessPreference,
+        pref_hash: str,
+        forgotten: _ForgottenFilter,
+    ) -> bool:
+        quote = item.evidence.quote
+        full_text = " ".join(part for part in (item.content, quote) if part)
+        if forgotten.matches_terms(
+            full_text, message_id=item.evidence.message_id, timestamp=item.updated_at
+        ):
+            return True
+        anchors = forgotten.applicable_anchors(
+            message_id=item.evidence.message_id, timestamp=item.updated_at
+        )
+        extra = (
+            [quote]
+            if quote and _normalized(quote).casefold() != _normalized(item.content).casefold()
+            else ()
+        )
+        return self._entity_exceeds_anchors(
+            "preference",
+            item.id,
+            item.content,
+            pref_hash,
+            anchors,
+            extra_texts=extra,
+        )
+
+    def _is_support_forgotten(
+        self,
+        item: SupportChoice,
+        support_text: str,
+        support_hash: str,
+        forgotten: _ForgottenFilter,
+    ) -> bool:
+        quote = item.evidence.quote
+        full_text = " ".join(part for part in (support_text, quote) if part)
+        if forgotten.matches_terms(
+            full_text, message_id=item.evidence.message_id, timestamp=item.updated_at
+        ):
+            return True
+        anchors = forgotten.applicable_anchors(
+            message_id=item.evidence.message_id, timestamp=item.updated_at
+        )
+        extra = (
+            [quote]
+            if quote and _normalized(quote).casefold() != _normalized(support_text).casefold()
+            else ()
+        )
+        return self._entity_exceeds_anchors(
+            "support",
+            item.id,
+            support_text,
+            support_hash,
+            anchors,
+            extra_texts=extra,
+        )
+
+    def visible_sessions(self, sessions: Sequence[SessionRecord]) -> list[SessionRecord]:
+        """Filter ``sessions`` against active forgotten-topic terms and semantic anchors."""
+        forgotten = self._forgotten_filter()
+        if not forgotten.active or not sessions:
+            return list(sessions)
+        texts = {item.id: _session_text(item) for item in sessions}
+        hashes = {entity_id: self._content_hash(text) for entity_id, text in texts.items()}
+        if forgotten.has_anchors:
+            self._load_indexed_vectors("session", hashes)
+        session_max_ids = self._session_max_message_ids()
+        return [
+            item
+            for item in sessions
+            if not self._is_session_forgotten(
+                item, texts[item.id], hashes[item.id], session_max_ids, forgotten
+            )
+        ]
+
+    def visible_claims(self, claims: Sequence[MemoryItem]) -> list[MemoryItem]:
+        """Filter ``claims`` against active forgotten-topic terms and semantic anchors."""
+        forgotten = self._forgotten_filter()
+        if not forgotten.active or not claims:
+            return list(claims)
+        texts = {item.id: " ".join([item.content, *item.aliases]) for item in claims}
+        hashes = {entity_id: self._content_hash(text) for entity_id, text in texts.items()}
+        if forgotten.has_anchors:
+            self._load_indexed_vectors("claim", hashes)
+        return [
+            item
+            for item in claims
+            if not self._is_claim_forgotten(item, texts[item.id], hashes[item.id], forgotten)
+        ]
+
+    def visible_interventions(
+        self, interventions: Sequence[InterventionRecord]
+    ) -> list[InterventionRecord]:
+        """Filter ``interventions`` against active forgotten-topic terms and semantic anchors."""
+        forgotten = self._forgotten_filter()
+        if not forgotten.active or not interventions:
+            return list(interventions)
+        texts = {item.id: _intervention_text(item) for item in interventions}
+        hashes = {entity_id: self._content_hash(text) for entity_id, text in texts.items()}
+        if forgotten.has_anchors:
+            self._load_indexed_vectors("intervention", hashes)
+        return [
+            item
+            for item in interventions
+            if not self._is_intervention_forgotten(item, texts[item.id], hashes[item.id], forgotten)
+        ]
 
     def _exceeds_forgotten_anchors(self, text: str, anchors: np.ndarray | None) -> bool:
         if anchors is None or self._embedder is None:
@@ -3227,10 +3726,10 @@ class MemoryStore:
         broad: bool = False,
         limit: int = DEFAULT_EXCERPT_LIMIT,
         query_entities: set[str] | None = None,
-        forgotten_terms: Sequence[str] = (),
-        forgotten_anchors: np.ndarray | None = None,
+        forgotten: _ForgottenFilter | None = None,
         now: datetime | None = None,
     ) -> list[ContextExcerpt]:
+        active_filter = forgotten or _ForgottenFilter()
         excluded = self._excluded_round_ids()
         all_active_refs = {item.id: item for item in self._round_refs() if item.id not in excluded}
         self._sync_round_token_index(all_active_refs)
@@ -3262,12 +3761,33 @@ class MemoryStore:
             allow_index_write=allow_index_write,
             embed_limit=MAX_ROUND_EMBEDDINGS_PER_RETRIEVAL,
         )
-        anchor_sims = self._anchor_similarities("round", forgotten_anchors)
-        blocked_by_anchor = {
-            int(entity_id)
-            for entity_id, sim in anchor_sims.items()
-            if sim >= FORGOTTEN_ANCHOR_CEILING
-        }
+        if query_vector is None and active_filter.has_anchors:
+            self._load_indexed_vectors("round", expected)
+
+        blocked_by_anchor: set[int] = set()
+        checked_by_vector: set[int] = set()
+        if active_filter.has_anchors:
+            with self._cache_lock:
+                round_table = self._vector_tables.get("round")
+                round_vectors: dict[int, np.ndarray] = {}
+                if round_table is not None:
+                    for rid in refs:
+                        key = str(rid)
+                        if round_table.hashes.get(key) == expected[key]:
+                            vec = round_table.vector(key)
+                            if vec is not None:
+                                round_vectors[rid] = vec
+            for rid, vec in round_vectors.items():
+                anchors = active_filter.applicable_anchors(
+                    message_id=rid, timestamp=refs[rid].created_at
+                )
+                if anchors is None:
+                    checked_by_vector.add(rid)
+                    continue
+                if vec.size == anchors.shape[1]:
+                    checked_by_vector.add(rid)
+                    if float((anchors @ vec).max()) >= FORGOTTEN_ANCHOR_CEILING:
+                        blocked_by_anchor.add(rid)
 
         if session_id is not None:
             ordered_refs = [
@@ -3281,14 +3801,16 @@ class MemoryStore:
                 item = loaded_rounds.get(ref.id)
                 if item is None:
                     continue
-                if forgotten_terms and _matches_any_term(forgotten_terms, item.text):
-                    continue
-                if (
-                    forgotten_anchors is not None
-                    and str(item.id) not in anchor_sims
-                    and self._exceeds_forgotten_anchors(item.text, forgotten_anchors)
+                if active_filter.matches_terms(
+                    item.text, message_id=item.id, timestamp=item.created_at
                 ):
                     continue
+                if active_filter.has_anchors and item.id not in checked_by_vector:
+                    round_anchors = active_filter.applicable_anchors(
+                        message_id=item.id, timestamp=item.created_at
+                    )
+                    if self._exceeds_forgotten_anchors(item.text, round_anchors):
+                        continue
                 results.append(
                     ContextExcerpt(
                         message_id=item.id,
@@ -3355,14 +3877,16 @@ class MemoryStore:
             item = loaded.get(rid)
             if item is None:
                 continue
-            if forgotten_terms and _matches_any_term(forgotten_terms, item.text):
-                continue
-            if (
-                forgotten_anchors is not None
-                and str(rid) not in anchor_sims
-                and self._exceeds_forgotten_anchors(item.text, forgotten_anchors)
+            if active_filter.matches_terms(
+                item.text, message_id=item.id, timestamp=item.created_at
             ):
                 continue
+            if active_filter.has_anchors and item.id not in checked_by_vector:
+                round_anchors = active_filter.applicable_anchors(
+                    message_id=item.id, timestamp=item.created_at
+                )
+                if self._exceeds_forgotten_anchors(item.text, round_anchors):
+                    continue
             filtered_pool.append((combined_scores[rid], item))
 
         if not filtered_pool:
@@ -3580,6 +4104,8 @@ class MemoryStore:
                 self._delete_semantic_entities("claim", [item.id])
             self._refresh_formulation_links()
             self._clean_pending_ids()
+            if any(result.values()):
+                self._bump_cache_generation(clear_queries=True)
         return result
 
     def delete_session(self, session_id: str) -> bool:
@@ -3604,6 +4130,7 @@ class MemoryStore:
         with self._connect() as database:
             database.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         self._delete_semantic_entities("session", [session_id])
+        self._bump_cache_generation(clear_queries=True)
         self._refresh_formulation_links()
         self._clean_pending_ids()
         return True
@@ -3625,6 +4152,7 @@ class MemoryStore:
                 if checks:
                     self._discard_telegram_output()
             if deleted or checks:
+                self._bump_cache_generation(clear_queries=True)
                 self._schedule_vacuum()
         return {"sessions": deleted, "wellbeing_checks": checks}
 
@@ -3916,6 +4444,7 @@ class MemoryStore:
         found: dict[int, _Round] = {}
         missing: list[_RoundRef] = []
         with self._cache_lock:
+            generation = self._cache_generation
             for ref in refs:
                 cached = self._round_cache.get(ref.id)
                 if cached is not None and cached.created_at == ref.created_at:
@@ -3926,17 +4455,54 @@ class MemoryStore:
         loaded = {item.id: item for item in self._decrypt_rounds(missing)}
         found.update(loaded)
         with self._cache_lock:
-            self._round_cache.update(loaded)
-            while len(self._round_cache) > ROUND_TEXT_CACHE_SIZE:
-                self._round_cache.popitem(last=False)
+            if self._cache_generation == generation:
+                self._round_cache.update(loaded)
+                while len(self._round_cache) > ROUND_TEXT_CACHE_SIZE:
+                    self._round_cache.popitem(last=False)
         return found
 
     def _clear_caches(self) -> None:
         with self._cache_lock:
+            self._cache_generation += 1
             self._vector_tables.clear()
             self._round_cache.clear()
             self._round_token_index.clear()
             self._query_vector_cache.clear()
+
+    def _bump_cache_generation(self, *, clear_queries: bool = False) -> None:
+        with self._cache_lock:
+            self._cache_generation += 1
+            if clear_queries:
+                self._query_vector_cache.clear()
+
+    def _prune_round_caches(self, round_ids: Iterable[int], *, clear_queries: bool = True) -> None:
+        ids = set(round_ids)
+        with self._cache_lock:
+            self._cache_generation += 1
+            for round_id in ids:
+                self._round_cache.pop(round_id, None)
+                self._round_token_index.remove(round_id)
+            round_table = self._vector_tables.get("round")
+            if round_table is not None:
+                for round_id in ids:
+                    round_table.remove(str(round_id))
+            if clear_queries:
+                self._query_vector_cache.clear()
+
+    def _prune_vector_cache(self, entity_type: str, entity_ids: Iterable[str]) -> None:
+        ids = list(entity_ids)
+        with self._cache_lock:
+            self._cache_generation += 1
+            table = self._vector_tables.get(entity_type)
+            if table is not None:
+                for entity_id in ids:
+                    table.remove(entity_id)
+            if entity_type == "round":
+                for entity_id in ids:
+                    with suppress(ValueError):
+                        round_id = int(entity_id)
+                        self._round_cache.pop(round_id, None)
+                        self._round_token_index.remove(round_id)
 
     def _message_time(self, message_id: int) -> str | None:
         with self._connect() as database:
@@ -3970,8 +4536,14 @@ class MemoryStore:
         suppressed = self._suppressed_round_ids() | round_ids
         self._write_state("suppressed_rounds", json.dumps(sorted(suppressed)).encode())
         self._delete_semantic_entities("round", [str(item) for item in round_ids])
+        self._prune_round_caches(round_ids, clear_queries=True)
 
-    def _rounds_carrying(self, wordings: Iterable[str]) -> set[int]:
+    def _rounds_carrying(
+        self,
+        wordings: Iterable[str],
+        *,
+        exclude_round_ids: set[int] | frozenset[int] = frozenset(),
+    ) -> set[int]:
         """Rounds whose user message or assistant reply repeats any of these wordings.
 
         A wording shorter than three words is too generic to match by content ("tired" occurs in
@@ -3982,9 +4554,12 @@ class MemoryStore:
             for wording in wordings
             if wording and len(re.findall(r"\w+", wording)) >= MIN_FORGET_QUOTE_WORDS
         ]
+        if not wordings:
+            return set()
+        refs = [ref for ref in self._round_refs() if ref.id not in exclude_round_ids]
         return {
             item.id
-            for item in self._decrypt_rounds(self._round_refs())
+            for item in self._decrypt_rounds(refs)
             if any(
                 _carries(wording, item.user) or _carries(wording, item.assistant)
                 for wording in wordings
@@ -3996,6 +4571,7 @@ class MemoryStore:
             return None
         cache_key = (self._embedding_model, _normalized(query).casefold())
         with self._cache_lock:
+            generation = self._cache_generation
             if cache_key in self._query_vector_cache:
                 self._query_vector_cache.move_to_end(cache_key)
                 return self._query_vector_cache[cache_key]
@@ -4006,11 +4582,49 @@ class MemoryStore:
                 "Semantic memory is unavailable. Run `filo setup` and try again."
             ) from error
         with self._cache_lock:
-            self._query_vector_cache[cache_key] = vector
-            self._query_vector_cache.move_to_end(cache_key)
-            while len(self._query_vector_cache) > QUERY_VECTOR_CACHE_SIZE:
-                self._query_vector_cache.popitem(last=False)
+            if self._cache_generation == generation:
+                self._query_vector_cache[cache_key] = vector
+                self._query_vector_cache.move_to_end(cache_key)
+                while len(self._query_vector_cache) > QUERY_VECTOR_CACHE_SIZE:
+                    self._query_vector_cache.popitem(last=False)
         return vector
+
+    def _load_indexed_vectors(self, entity_type: str, expected: dict[str, str]) -> None:
+        """Load existing SQLite vectors for ``expected`` into RAM without a query vector."""
+        if not self._embedding_model or not expected:
+            return
+        with self._cache_lock:
+            generation = self._cache_generation
+            table = self._vector_tables.setdefault(entity_type, _VectorTable())
+            for entity_id, content_hash in expected.items():
+                if entity_id in table.hashes and table.hashes[entity_id] != content_hash:
+                    table.remove(entity_id)
+            missing = [item for item in expected if item not in table.rows]
+            capacity = len(table.ids) + len(missing)
+        if not missing:
+            return
+        for start in range(0, len(missing), 500):
+            batch = missing[start : start + 500]
+            with self._connect() as database:
+                rows = database.execute(
+                    "SELECT entity_id, content_hash, dimensions, payload FROM semantic_index "
+                    "WHERE model = ? AND entity_type = ? AND entity_id IN "
+                    f"({','.join('?' for _ in batch)})",
+                    (self._embedding_model, entity_type, *batch),
+                ).fetchall()
+            batch_loaded: dict[str, np.ndarray] = {}
+            for entity_id, content_hash, dimensions, payload in rows:
+                if expected[entity_id] != content_hash:
+                    continue
+                raw = self._decrypt(payload, aad=_aad("semantic_index", entity_type, entity_id))
+                unit: np.ndarray | None = None
+                if len(raw) == dimensions * 2:
+                    unit = _unit(np.frombuffer(raw, dtype="<f2").astype(np.float32))
+                elif len(raw) == dimensions * 4:
+                    unit = _unit(np.frombuffer(raw, dtype="<f4"))
+                if unit is not None:
+                    batch_loaded[entity_id] = unit
+            self._put_vectors(table, expected, batch_loaded, capacity, generation=generation)
 
     def _semantic_text_scores(
         self,
@@ -4049,15 +4663,16 @@ class MemoryStore:
             return {}
         try:
             with self._cache_lock:
+                generation = self._cache_generation
                 table = self._vector_tables.setdefault(entity_type, _VectorTable())
                 for entity_id in [
                     item for item in table.ids if expected.get(item) != table.hashes[item]
                 ]:
                     table.remove(entity_id)
                 missing = [item for item in expected if item not in table.rows]
+                capacity = len(table.ids) + len(missing)
             found: set[str] = set()
             loaded: dict[str, np.ndarray] = {}
-            capacity = len(table.ids) + len(missing)
             for start in range(0, len(missing), 500):
                 batch = missing[start : start + 500]
                 with self._connect() as database:
@@ -4082,7 +4697,7 @@ class MemoryStore:
                     if unit is not None:
                         batch_loaded[entity_id] = unit
                 # Straight into the matrix, so a cold start never holds the vectors twice.
-                self._put_vectors(table, expected, batch_loaded, capacity)
+                self._put_vectors(table, expected, batch_loaded, capacity, generation=generation)
                 found.update(batch_loaded)
             embed = [item for item in missing if item not in found][:embed_limit]
             if embed:
@@ -4119,7 +4734,7 @@ class MemoryStore:
                             "dimensions = excluded.dimensions, payload = excluded.payload",
                             rows_to_write,
                         )
-            self._put_vectors(table, expected, loaded, capacity)
+            self._put_vectors(table, expected, loaded, capacity, generation=generation)
             with self._cache_lock:
                 return {
                     entity_id: score
@@ -4139,10 +4754,14 @@ class MemoryStore:
         expected: dict[str, str],
         vectors: dict[str, np.ndarray],
         capacity: int,
+        *,
+        generation: int | None = None,
     ) -> None:
         if not vectors:
             return
         with self._cache_lock:
+            if generation is not None and self._cache_generation != generation:
+                return
             table.reserve(
                 max(capacity, len(table.ids) + len(vectors)), next(iter(vectors.values())).size
             )
@@ -4157,6 +4776,7 @@ class MemoryStore:
                 "DELETE FROM semantic_index WHERE entity_type = ? AND entity_id = ?",
                 ((entity_type, entity_id) for entity_id in entity_ids),
             )
+        self._prune_vector_cache(entity_type, entity_ids)
 
     def _delete_message_ids(self, message_ids: list[int]) -> None:
         if not message_ids:
@@ -4175,6 +4795,7 @@ class MemoryStore:
                 "DELETE FROM messages WHERE id = ?", ((item,) for item in message_ids)
             )
         self._delete_semantic_entities("round", [str(item) for item in message_ids])
+        self._prune_round_caches(message_ids, clear_queries=True)
         for claim in self.list_claims(include_inactive=True):
             claim.evidence = [
                 reference for reference in claim.evidence if reference.message_id not in message_set
@@ -4456,9 +5077,7 @@ class MemoryStore:
                     os.link(tmp_path, path)
                 except FileExistsError:
                     continue
-                except OSError as error:
-                    if error.errno not in {errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.EACCES}:
-                        raise
+                except OSError:
                     try:
                         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                     except FileExistsError:
@@ -4499,7 +5118,9 @@ class MemoryStore:
         )
         try:
             database.execute("PRAGMA secure_delete = ON")
-            database.execute("VACUUM")
+            database.execute("PRAGMA temp_store = MEMORY")
+            with suppress(sqlite3.OperationalError):
+                database.execute("VACUUM")
         finally:
             database.close()
         restrict_owner_only(self.database_path)
@@ -5052,27 +5673,26 @@ def _bm25_passes(
 ) -> bool:
     """Compound BM25 acceptance gate.
 
-    Requires at least two matched content terms above a corpus-calibrated BM25 floor, or a single
+    Requires at least two matched content terms above a small fixed BM25 floor, or a single
     rare high-IDF entity match, preventing 1-word stopword/common-word flooding while preserving
-    exact proper-noun recall.
+    recurring primary topics, small corpora, and exact proper-noun recall.
     """
     if bm25 <= 0.0 or not matched_terms or total_docs <= 0:
         return False
     if len(matched_terms) >= MIN_LEXICAL_OVERLAP:
-        threshold = min(BM25_MULTI_TERM_THRESHOLD, max(0.35, 0.55 * math.log(total_docs + 1.5)))
-        return bm25 >= threshold
+        return bm25 >= BM25_MULTI_TERM_FLOOR
     # Single-term match: allow only a rare high-IDF entity (proper noun or rare distinctive token).
     (token,) = tuple(matched_terms)
     df = dfs.get(token, total_docs)
-    idf = math.log((total_docs - df + 0.5) / (df + 0.5) + 1.0)
-    if token in query_entities and df <= max(2, int(total_docs * 0.05)) and total_docs >= 2:
+    if token in query_entities and df <= max(2, int(total_docs * 0.05)):
         return True
+    idf = math.log((total_docs - df + 0.5) / (df + 0.5) + 1.0)
     return (
         total_docs >= 5
         and df <= max(2, int(total_docs * 0.05))
         and idf >= BM25_RARE_ENTITY_IDF
         and (len(token) >= 6 or any(ch.isdigit() for ch in token))
-        and bm25 >= BM25_RARE_ENTITY_IDF
+        and bm25 >= BM25_RARE_ENTITY_IDF * 0.75
     )
 
 
@@ -5228,6 +5848,9 @@ def _claims_conflict(left: str, right: str) -> bool:
     return different_numbers or opposite_negation or distinct_names
 
 
+_SENTENCE_START = re.compile(r"(?:^|[.!?\n\r])[\s\"'\u201c\u2018(\[]*$")
+
+
 def _named_tokens(value: str) -> set[str]:
     ignored = {
         "I",
@@ -5243,11 +5866,16 @@ def _named_tokens(value: str) -> set[str]:
         "Io",
         "Mi",
     }
-    return {
-        token.casefold()
-        for token in re.findall(r"\b[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'-]+\b", value)
-        if token not in ignored
-    }
+    names: set[str] = set()
+    for match in re.finditer(r"\b[A-ZÀ-ÖØ-Þ][A-Za-zÀ-ÖØ-öø-ÿ'-]+\b", value):
+        token = match.group(0)
+        if token in ignored or _SENTENCE_START.search(value[: match.start()]):
+            continue
+        folded = token.casefold()
+        if folded in _STOPWORDS or folded.split("'", 1)[0] == "i":
+            continue
+        names.add(folded)
+    return names
 
 
 _APOSTROPHES = str.maketrans({"\u2019": "'", "\u02bc": "'", "\u00b4": "'"})
@@ -5455,6 +6083,12 @@ def _current_support(item: MemoryItem) -> list[EvidenceRef]:
         if reference.relation is EvidenceRelation.SUPPORTS
         and (reference.quote or "").casefold() not in superseded
     ]
+
+
+def _has_session_reflection(session: SessionRecord) -> bool:
+    return bool(session.summary) or any(
+        getattr(session, field_name) for field_name in SESSION_REFLECTION_LIST_FIELDS
+    )
 
 
 def _clear_session_reflection(session: SessionRecord) -> None:

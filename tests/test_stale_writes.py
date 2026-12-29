@@ -5,6 +5,7 @@ or formulation read before another process forgot, corrected, or deleted somethi
 """
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 from evals.costs import BudgetExceeded
 from filo.chat import ChatSession
-from filo.memory import ClaimCorrection, MemoryKind, MemoryStore, UserReport
+from filo.memory import ClaimCorrection, MemoryKind, MemoryStore, SessionEndReason, UserReport
 from filo.protocol import ProtocolPack
 
 models.ALLOW_MODEL_REQUESTS = False
@@ -213,3 +214,73 @@ def test_a_stale_turn_never_reopens_a_session_another_process_closed(tmp_path) -
     [reloaded] = [item for item in store.list_sessions() if item.id == session.id]
     assert reloaded.ended_at is not None and reloaded.summary == "Work was busy."
     assert store.active_session() is None
+
+
+def test_concurrent_empty_close_preserves_committed_session_reflection(tmp_path) -> None:
+    store = MemoryStore(tmp_path)
+    t0 = datetime(2026, 10, 1, 9, 0, tzinfo=UTC)
+    session = store.start_session(t0)
+    store.save_turn(session, "Sleep has been rough this week", "Tell me more.", [], t0)
+
+    # Process B reads the open session before Process A closes and consolidates it.
+    other = MemoryStore(tmp_path)
+    stale_snapshot = other.active_session()
+    assert stale_snapshot is not None
+
+    committed = store.close_session(
+        session,
+        summary="Sleep disruption this week.",
+        themes=["sleep"],
+        meaningful_changes=["tried going to bed earlier"],
+        end_reason=SessionEndReason.EXPLICIT,
+        now=t0 + timedelta(minutes=30),
+    )
+
+    # Process B issues a deferred empty close or failed consolidation on its stale snapshot.
+    other.close_session(
+        stale_snapshot,
+        summary="",
+        consolidation_error="TimeoutError",
+        end_reason=SessionEndReason.INACTIVITY,
+        now=t0 + timedelta(hours=1),
+    )
+
+    [reloaded] = [item for item in store.list_sessions() if item.id == session.id]
+    assert reloaded.ended_at == committed.ended_at
+    assert reloaded.end_reason is SessionEndReason.EXPLICIT
+    assert reloaded.consolidation_error is None
+    assert reloaded.summary == "Sleep disruption this week."
+    assert reloaded.themes == ["sleep"]
+    assert reloaded.meaningful_changes == ["tried going to bed earlier"]
+
+    # Deferred close with empty summary can still be filled later by actual consolidation.
+    s2 = store.start_session(t0 + timedelta(days=1))
+    store.save_turn(s2, "Second session note", "Noted.", [], t0 + timedelta(days=1))
+    store.close_session(
+        s2, summary="", end_reason=SessionEndReason.EXPLICIT, now=t0 + timedelta(days=1, minutes=5)
+    )
+    store.close_session(
+        s2,
+        summary="Consolidated deferred summary.",
+        themes=["work"],
+        end_reason=SessionEndReason.EXPLICIT,
+        now=t0 + timedelta(days=1, minutes=6),
+    )
+    reloaded_s2 = next(item for item in store.list_sessions() if item.id == s2.id)
+    assert reloaded_s2.summary == "Consolidated deferred summary."
+    assert reloaded_s2.themes == ["work"]
+
+    # Reflection populated only via list fields (empty summary) is also preserved on empty close.
+    s3 = store.start_session(t0 + timedelta(days=2))
+    store.close_session(
+        s3, summary="", themes=["boundary setting"], now=t0 + timedelta(days=2, minutes=5)
+    )
+    other.close_session(
+        s3.model_copy(deep=True),
+        summary="",
+        consolidation_error="TimeoutError",
+        now=t0 + timedelta(days=2, minutes=10),
+    )
+    reloaded_s3 = next(item for item in store.list_sessions() if item.id == s3.id)
+    assert reloaded_s3.themes == ["boundary setting"]
+    assert reloaded_s3.consolidation_error is None

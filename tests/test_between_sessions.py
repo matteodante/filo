@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -646,3 +647,117 @@ def test_wellbeing_trend_lines_show_compact_item_shifts_en_and_it(tmp_path: Path
     assert (
         build_recap(store, 52, include_wellbeing=False, now=T0 + timedelta(days=20)).wellbeing == []
     )
+
+
+def test_build_recap_filters_forgotten_terms_and_semantic_anchors(tmp_path: Path) -> None:
+    class SynonymEmbedder:
+        def _vec(self, text: str) -> list[float]:
+            folded = text.casefold()
+            if any(word in folded for word in ("gravidanza", "incinta", "maternita")):
+                return [1.0, 0.0, 0.0]
+            return [0.0, 1.0, 0.0]
+
+        def embed_documents_sync(self, docs: list[str]) -> SimpleNamespace:
+            return SimpleNamespace(embeddings=[self._vec(doc) for doc in docs])
+
+        def embed_query_sync(self, query: str) -> SimpleNamespace:
+            return SimpleNamespace(embeddings=[self._vec(query)])
+
+    store = MemoryStore(tmp_path, embedding_model="test:synonym", embedder=SynonymEmbedder())
+
+    s1 = store.start_session(T0)
+    m1 = store.save_turn(s1, "Mia sorella e incinta e sono agitata", "Capisco.", [], T0)
+    store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Mia sorella e incinta e sono agitata",
+                evidence_quote="Mia sorella e incinta e sono agitata",
+            )
+        ],
+        m1,
+        "Mia sorella e incinta e sono agitata",
+        now=T0,
+    )
+    store.create_intervention(
+        skill="take-a-small-step",
+        description="Scrivere una nota su come reagire alla notizia che e incinta",
+        state=InterventionState.AGREED,
+        linked_claim_ids=[],
+        evidence_message_id=m1,
+        now=T0,
+    )
+    store.close_session(
+        s1,
+        summary="Notizia della sorella incinta.",
+        themes=["sorella incinta"],
+        now=T0 + timedelta(hours=1),
+    )
+
+    s2 = store.start_session(T0 + timedelta(days=2))
+    m2 = store.save_turn(s2, "Ho curato il giardino domenica", "Bello.", [], T0 + timedelta(days=2))
+    store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Ho curato il giardino domenica",
+                evidence_quote="Ho curato il giardino domenica",
+            )
+        ],
+        m2,
+        "Ho curato il giardino domenica",
+        now=T0 + timedelta(days=2),
+    )
+    store.close_session(
+        s2,
+        summary="Giardinaggio domenicale.",
+        themes=["sorella incinta", "giardino"],
+        now=T0 + timedelta(days=2, hours=1),
+    )
+
+    # Forget using synonym term "gravidanza" (0 lexical overlap with "incinta", cosine 1.0).
+    s3 = store.start_session(T0 + timedelta(days=5))
+    req = "Per favore dimentica tutto sulla gravidanza"
+    req_id = store.save_turn(s3, req, "Fatto.", [], T0 + timedelta(days=5))
+    store.forget_content([], "Per favore dimentica", req_id, req, topic_terms=["gravidanza"])
+
+    recap = build_recap(store, 4, now=T0 + timedelta(days=6))
+    dumped = recap.model_dump_json().casefold()
+    assert "incinta" not in dumped
+    assert "gravidanza" not in dumped
+    assert all(item.id != s1.id for item in recap.sessions)
+    assert recap.experiments == []
+    assert all("incinta" not in (item.content or "") for item in recap.new_reports)
+    assert all("incinta" not in item.theme for item in recap.recurring_themes)
+    assert "giardino" in dumped
+
+    # Voluntary revisit AFTER the forget cutoff appears cleanly in recap.
+    s4 = store.start_session(T0 + timedelta(days=8))
+    m4 = store.save_turn(
+        s4,
+        "Oggi voglio riparlare della gravidanza di mia sorella",
+        "Va bene.",
+        [],
+        T0 + timedelta(days=8),
+    )
+    store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="Voglio riparlare della gravidanza di mia sorella",
+                evidence_quote="Oggi voglio riparlare della gravidanza di mia sorella",
+            )
+        ],
+        m4,
+        "Oggi voglio riparlare della gravidanza di mia sorella",
+        now=T0 + timedelta(days=8),
+    )
+    store.close_session(
+        s4,
+        summary="Ha scelto di riparlare della gravidanza.",
+        themes=["gravidanza"],
+        now=T0 + timedelta(days=8, hours=1),
+    )
+    revisited = build_recap(store, 4, now=T0 + timedelta(days=9))
+    assert any(item.id == s4.id for item in revisited.sessions)
+    assert any("gravidanza" in (item.content or "").casefold() for item in revisited.new_reports)

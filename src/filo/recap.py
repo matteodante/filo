@@ -94,12 +94,14 @@ def build_recap(
     """
     weeks = max(1, min(weeks, MAX_RECAP_WEEKS))
     since = ((now or datetime.now(UTC)) - timedelta(weeks=weeks)).isoformat()
-    sessions = [
-        item
-        for item in store.list_sessions()
-        if (item.ended_at or item.last_activity_at) >= since
-        and (item.summary or item.themes or item.meaningful_changes)
-    ]
+    sessions = store.visible_sessions(
+        [
+            item
+            for item in store.list_sessions()
+            if (item.ended_at or item.last_activity_at) >= since
+            and (item.summary or item.themes or item.meaningful_changes)
+        ]
+    )
     sessions.sort(key=lambda item: item.started_at)
     theme_sessions: dict[str, list[str]] = {}
     for session in sessions:
@@ -107,6 +109,19 @@ def build_recap(
             theme_sessions.setdefault(theme, []).append(session.id)
     recurring = Counter({theme: len(ids) for theme, ids in theme_sessions.items()})
     claims = store.list_claims(include_inactive=True)
+    visible_active_claim_ids = {
+        item.id
+        for item in store.visible_claims(
+            [item for item in claims if item.lifecycle is ClaimLifecycle.ACTIVE]
+        )
+    }
+    experiments = store.visible_interventions(
+        [
+            item
+            for item in sorted(store.list_interventions(), key=lambda item: item.updated_at)
+            if item.updated_at >= since
+        ]
+    )
 
     def recap_claim(item: MemoryItem, at: str) -> RecapClaim:
         active = item.lifecycle is ClaimLifecycle.ACTIVE
@@ -140,28 +155,29 @@ def build_recap(
         ],
         experiments=[
             RecapExperiment.model_validate(item, from_attributes=True)
-            for item in sorted(store.list_interventions(), key=lambda item: item.updated_at)
-            if item.updated_at >= since
-        ][-MAX_ITEMS:],
+            for item in experiments[-MAX_ITEMS:]
+        ],
         new_reports=[
             recap_claim(item, item.first_seen_at)
             for item in claims
             if item.origin is ClaimOrigin.USER_STATEMENT
-            and item.lifecycle is ClaimLifecycle.ACTIVE
+            and item.id in visible_active_claim_ids
             and item.first_seen_at >= since
         ][-MAX_ITEMS:],
         reviewed_hypotheses=[
             recap_claim(item, item.last_reviewed_at)
             for item in claims
             if item.origin is ClaimOrigin.AGENT_HYPOTHESIS
-            and item.lifecycle is ClaimLifecycle.ACTIVE
+            and item.id in visible_active_claim_ids
             and item.last_reviewed_at
             and item.last_reviewed_at >= since
         ][-MAX_ITEMS:],
         corrected=[
             recap_claim(item, item.superseded_at)
             for item in claims
-            if item.superseded_at and item.superseded_at >= since
+            if item.superseded_at
+            and item.superseded_at >= since
+            and (item.lifecycle is not ClaimLifecycle.ACTIVE or item.id in visible_active_claim_ids)
         ][-MAX_ITEMS:],
         wellbeing=[
             RecapWellbeing(
