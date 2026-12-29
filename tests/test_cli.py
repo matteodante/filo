@@ -1,23 +1,28 @@
 import errno
 import json
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.error import URLError
 
+import httpx2
 import pytest
 from pydantic_ai import ModelRequest, ModelResponse, UserPromptPart
 from pydantic_ai.embeddings import TestEmbeddingModel
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import TextPart, ToolCallPart, ToolReturnPart
 from pydantic_ai.models import infer_model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
+from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
+from pydantic_ai.models.openrouter import OpenRouterModel
 
 import filo.auth as auth
 from filo.chat import (
+    MAX_CONTEXT_WINDOW_TOKENS,
     MAX_REQUEST_OUTPUT_TOKENS,
     TurnStreamEvent,
     TurnStreamKind,
@@ -35,17 +40,31 @@ from filo.cli import (
     _local_endpoint_report,
     _local_model_names,
     _model_context_window,
+    _permission_hygiene_report,
+    _report_failure,
     _select_model,
     _setup,
     build_parser,
     main,
 )
 from filo.failures import SetupProblem
-from filo.memory import MemoryKind, MemoryMode, MemoryStore, UserReport
+from filo.memory import InterventionState, MemoryKind, MemoryMode, MemoryStore, UserReport
 from filo.process_lock import exclusive_lock
 
 
-def test_guided_setup_advertises_only_the_supported_chatgpt_provider(
+def _mock_http_client(
+    handler: Any,
+) -> Any:
+    transport = httpx2.MockTransport(handler)
+    return lambda *, timeout=2.0, headers=None: httpx2.Client(
+        timeout=httpx2.Timeout(timeout, connect=timeout),
+        headers=headers,
+        transport=transport,
+        follow_redirects=False,
+    )
+
+
+def test_guided_setup_exposes_tier_labeled_providers_with_codex_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, object] = {}
@@ -60,9 +79,23 @@ def test_guided_setup_advertises_only_the_supported_chatgpt_provider(
     assert _select_model() == DEFAULT_CODEX_MODEL
     choices = captured["choices"]
     assert isinstance(choices, list)
-    assert [(choice.title, choice.value) for choice in choices] == [
-        ("ChatGPT Plus/Pro — GPT-6.2 Sol", DEFAULT_CODEX_MODEL)
+    values = [choice.value for choice in choices]
+    titles = [choice.title for choice in choices]
+    assert captured["default"] == DEFAULT_CODEX_MODEL
+    assert values == [
+        DEFAULT_CODEX_MODEL,
+        "anthropic:claude-sonnet-5-6",
+        "anthropic:claude-opus-5-6",
+        "openai:gpt-6.2-sol",
+        "google:gemini-4-carbon",
+        "google:gemini-helium",
+        "openrouter:anthropic/claude-sonnet-5-6",
+        "deepseek:deepseek-chat",
+        "ollama:",
     ]
+    assert "Tier 1 (Evaluated Alpha)" in titles[0]
+    assert all("Tier 2 (API key — unevaluated)" in title for title in titles[1:-1])
+    assert "Tier 3 (Local — unevaluated)" in titles[-1]
 
 
 def test_guided_setup_offers_a_reachable_local_server_before_chatgpt(
@@ -80,47 +113,57 @@ def test_guided_setup_offers_a_reachable_local_server_before_chatgpt(
     assert _select_model() == "local:small"
     choices = captured["choices"]
     assert isinstance(choices, list)
-    assert [(choice.title, choice.value) for choice in choices] == [
-        ("Local server — small", "local:small"),
-        ("Local server — large", "local:large"),
-        ("ChatGPT Plus/Pro — GPT-6.2 Sol", DEFAULT_CODEX_MODEL),
+    assert [(choice.title, choice.value) for choice in choices[:3]] == [
+        ("Tier 3 (Local — unevaluated) · Local server — small", "local:small"),
+        ("Tier 3 (Local — unevaluated) · Local server — large", "local:large"),
+        ("Tier 1 (Evaluated Alpha) · ChatGPT Plus/Pro — GPT-6.2 Sol", DEFAULT_CODEX_MODEL),
     ]
     assert captured["default"] == "local:small"
 
 
-def test_local_model_names_reads_the_openai_compatible_catalogue(
+def test_guided_setup_prompts_for_custom_ollama_model_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    requested: list[str] = []
+    monkeypatch.setattr("filo.cli._local_model_names", list)
+    monkeypatch.setattr(
+        "filo.cli.questionary.select",
+        lambda *_, **__: SimpleNamespace(ask=lambda: "ollama:"),
+    )
+    monkeypatch.setattr(
+        "filo.cli.questionary.text",
+        lambda *_, **__: SimpleNamespace(ask=lambda: "qwen3:8b"),
+    )
 
-    class Response:
-        def __enter__(self) -> "Response":
-            return self
+    assert _select_model() == "ollama:qwen3:8b"
 
-        def __exit__(self, *args: object) -> None:
-            pass
 
-        def read(self) -> bytes:
-            return json.dumps({"data": [{"id": "small"}, {"id": ""}, {"no_id": True}]}).encode()
+def test_local_model_names_reads_the_openai_compatible_catalogue_with_auth_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested: list[tuple[str, str | None]] = []
 
-    def urlopen(url: str, timeout: float) -> object:
-        requested.append(url)
-        return Response()
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requested.append((str(request.url), request.headers.get("authorization")))
+        return httpx2.Response(
+            200,
+            json={"data": [{"id": "small"}, {"id": ""}, {"no_id": True}]},
+        )
 
     monkeypatch.setenv("FILO_LOCAL_BASE_URL", "https://example.invalid/v1/")
-    monkeypatch.setattr("filo.cli.urlopen", urlopen)
+    monkeypatch.setenv("FILO_LOCAL_API_KEY", "local-secret-token")
+    monkeypatch.setattr("filo.cli._http_client", _mock_http_client(handler))
 
     assert _local_model_names() == ["small"]
-    assert requested == ["https://example.invalid/v1/models"]
+    assert requested == [("https://example.invalid/v1/models", "Bearer local-secret-token")]
 
 
 def test_local_model_names_is_empty_when_the_server_is_unreachable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def urlopen(url: str, timeout: float) -> object:
-        raise OSError("unreachable")
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("unreachable", request=request)
 
-    monkeypatch.setattr("filo.cli.urlopen", urlopen)
+    monkeypatch.setattr("filo.cli._http_client", _mock_http_client(handler))
 
     assert _local_model_names() == []
 
@@ -128,11 +171,14 @@ def test_local_model_names_is_empty_when_the_server_is_unreachable(
 def test_local_endpoint_report_names_the_local_network_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def urlopen(url: str, timeout: float) -> object:
-        raise URLError(OSError(errno.EHOSTUNREACH, "No route to host"))
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("No route to host", request=request) from OSError(
+            errno.EHOSTUNREACH, "No route to host"
+        )
 
     monkeypatch.setenv("FILO_LOCAL_BASE_URL", "http://rig.invalid:8080/v1")
-    monkeypatch.setattr("filo.cli.urlopen", urlopen)
+    monkeypatch.delenv("FILO_LOCAL_API_KEY", raising=False)
+    monkeypatch.setattr("filo.cli._http_client", _mock_http_client(handler))
 
     report = _local_endpoint_report()
 
@@ -143,29 +189,50 @@ def test_local_endpoint_report_names_the_local_network_block(
 def test_local_endpoint_report_separates_other_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def urlopen(url: str, timeout: float) -> object:
-        raise URLError(OSError(errno.ECONNREFUSED, "Connection refused"))
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("Connection refused", request=request) from OSError(
+            errno.ECONNREFUSED, "Connection refused"
+        )
 
-    monkeypatch.setattr("filo.cli.urlopen", urlopen)
+    monkeypatch.delenv("FILO_LOCAL_API_KEY", raising=False)
+    monkeypatch.setattr("filo.cli._http_client", _mock_http_client(handler))
 
     report = _local_endpoint_report()
 
     assert "local network permission" not in report
-    assert "URLError" in report
+    assert "ConnectError" in report
 
 
-def test_local_conversation_model_targets_the_configured_server_with_high_effort(
+def test_local_conversation_model_omits_reasoning_effort_by_default_and_sets_max_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FILO_LOCAL_BASE_URL", "https://example.invalid/v1")
     monkeypatch.delenv("FILO_LOCAL_API_KEY", raising=False)
+    monkeypatch.delenv("FILO_LOCAL_REASONING_EFFORT", raising=False)
 
     model = _conversation_model(MemoryStore(tmp_path), "local:qwen")
 
     assert isinstance(model, OpenAIChatModel)
     assert model.model_name == "qwen"
     assert model.base_url == "https://example.invalid/v1/"
-    assert model.settings == {"openai_reasoning_effort": "xhigh"}
+    assert model.settings == {"max_tokens": MAX_REQUEST_OUTPUT_TOKENS}
+    assert "openai_reasoning_effort" not in model.settings
+
+
+def test_local_conversation_model_honors_explicit_reasoning_effort_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FILO_LOCAL_BASE_URL", "http://localhost:8080/v1")
+    monkeypatch.setenv("FILO_LOCAL_REASONING_EFFORT", "high")
+    monkeypatch.delenv("FILO_LOCAL_API_KEY", raising=False)
+
+    model = _conversation_model(MemoryStore(tmp_path), "local:qwen")
+
+    assert isinstance(model, OpenAIChatModel)
+    assert model.settings == {
+        "max_tokens": MAX_REQUEST_OUTPUT_TOKENS,
+        "openai_reasoning_effort": "high",
+    }
 
 
 @pytest.mark.parametrize("saved_locale", [None, "en-US", "it-IT"])
@@ -542,7 +609,7 @@ def test_crisis_command_shows_static_resources_after_a_model_failure(
 
     output = capsys.readouterr().out  # type: ignore[attr-defined]
     assert calls == ["I am not safe tonight."]
-    assert output.index("/crisis shows emergency resources") < output.index("112")
+    assert output.index("/crisis mostra i contatti di emergenza") < output.index("112")
     assert crisis_resources("it-IT") in output
     assert "1522" in output
     assert store.list_sessions() == []
@@ -827,22 +894,19 @@ def test_context_window_override_is_bounded() -> None:
 def test_ollama_context_window_is_detected_and_capped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class Response:
-        def __enter__(self) -> "Response":
-            return self
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/ps":
+            return httpx2.Response(200, json={"models": []})
+        assert request.url.path == "/api/show"
+        return httpx2.Response(200, json={"model_info": {"model.context_length": 262_144}})
 
-        def __exit__(self, *args: object) -> None:
-            pass
-
-        def read(self) -> bytes:
-            return json.dumps({"model_info": {"model.context_length": 262_144}}).encode()
-
-    monkeypatch.setattr("filo.cli.urlopen", lambda *args, **kwargs: Response())
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.setattr("filo.cli._http_client", _mock_http_client(handler))
 
     assert _model_context_window("ollama:test") == 128_000
 
 
-def test_ollama_conversation_is_forced_to_loopback(
+def test_ollama_conversation_preserves_custom_base_url_and_sets_default_when_unset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = MemoryStore(tmp_path)
@@ -853,11 +917,23 @@ def test_ollama_conversation_is_forced_to_loopback(
     state.embedding_model = DEFAULT_EMBEDDING_MODEL
     state.consent_version = "alpha-2"
     store.save_app_state(state)
-    monkeypatch.setenv("OLLAMA_BASE_URL", "https://example.invalid/v1")
+    captured_models: list[object] = []
     monkeypatch.setattr("filo.cli._default_embedder", lambda **_: object())
-    monkeypatch.setattr("filo.cli.ChatSession", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        "filo.cli.ChatSession",
+        lambda model, *_args, **_kwargs: captured_models.append(model) or object(),
+    )
     monkeypatch.setattr("filo.cli._chat", lambda *_: 0)
 
+    # Explicit valid OLLAMA_BASE_URL is preserved (no longer clobbered to localhost).
+    monkeypatch.setenv("OLLAMA_BASE_URL", "https://ollama.example.invalid/v1")
+    assert main(["--data-dir", str(tmp_path), "chat", "--plain"]) == 0
+    assert os.environ["OLLAMA_BASE_URL"] == "https://ollama.example.invalid/v1"
+    assert isinstance(captured_models[-1], OllamaModel)
+    assert captured_models[-1].settings["max_tokens"] == MAX_REQUEST_OUTPUT_TOKENS
+
+    # When unset, OLLAMA_BASE_URL defaults cleanly to loopback.
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
     assert main(["--data-dir", str(tmp_path), "chat", "--plain"]) == 0
     assert os.environ["OLLAMA_BASE_URL"] == "http://localhost:11434/v1"
 
@@ -941,6 +1017,9 @@ def test_telegram_service_install_uses_saved_configuration(
         ),
     )
     monkeypatch.setenv("FILO_LOCAL_BASE_URL", "http://rig.invalid:8080/v1")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.invalid:11434/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-leak")
+    monkeypatch.setenv("FILO_LOCAL_API_KEY", "must-not-leak-local")
     monkeypatch.setattr("filo.cli.sys.argv", [str(tmp_path / "filo")])
     (tmp_path / "filo").write_text("#!/bin/sh\n")
     (tmp_path / "filo").chmod(0o755)
@@ -954,6 +1033,7 @@ def test_telegram_service_install_uses_saved_configuration(
     assert data_dir == tmp_path.resolve()
     assert environment == {
         "FILO_LOCAL_BASE_URL": "http://rig.invalid:8080/v1",
+        "OLLAMA_BASE_URL": "http://ollama.invalid:11434/v1",
         "PYTHONUNBUFFERED": "1",
     }
     assert "installed and started" in capsys.readouterr().out  # type: ignore[attr-defined]
@@ -1379,3 +1459,398 @@ def test_setup_keeps_listener_state_written_while_it_waits_at_a_prompt(
     assert state.telegram_allowed_user_id == 42
     assert state.telegram_update_offset == 99
     assert state.telegram_consent_version == "listener-consent"
+
+
+@pytest.mark.parametrize(
+    ("model_spec", "secret_name", "env_name", "expected_cls"),
+    [
+        ("openai:gpt-6.2-sol", "openai_api_key", "OPENAI_API_KEY", OpenAIResponsesModel),
+        (
+            "anthropic:claude-sonnet-5-6",
+            "anthropic_api_key",
+            "ANTHROPIC_API_KEY",
+            AnthropicModel,
+        ),
+        ("google:gemini-4-carbon", "google_api_key", "GOOGLE_API_KEY", GoogleModel),
+        (
+            "openrouter:anthropic/claude-sonnet-5-6",
+            "openrouter_api_key",
+            "OPENROUTER_API_KEY",
+            OpenRouterModel,
+        ),
+        ("deepseek:deepseek-chat", "deepseek_api_key", "DEEPSEEK_API_KEY", OpenAIChatModel),
+    ],
+)
+def test_provider_secrets_pass_directly_without_mutating_os_environ_and_cap_max_tokens(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_spec: str,
+    secret_name: str,
+    env_name: str,
+    expected_cls: type[object],
+) -> None:
+    store = MemoryStore(tmp_path)
+    store.save_secret(secret_name, b"stored-secret-key")
+    monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    model = _conversation_model(store, model_spec)
+
+    assert isinstance(model, expected_cls)
+    assert model.settings["max_tokens"] == MAX_REQUEST_OUTPUT_TOKENS  # type: ignore[index]
+    assert env_name not in os.environ
+    assert "GEMINI_API_KEY" not in os.environ
+
+
+def test_codex_model_never_sets_max_tokens(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    model = _conversation_model(store, DEFAULT_CODEX_MODEL, check_login=False)
+
+    assert not isinstance(model, str)
+    assert "max_tokens" not in (model.settings or {})
+
+
+@pytest.mark.parametrize("bad_url", ["file:///etc/passwd", "ftp://example.com/v1", "http://"])
+def test_ssrf_guard_rejects_non_http_local_and_ollama_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_url: str, capsys: object
+) -> None:
+    store = MemoryStore(tmp_path)
+    monkeypatch.setenv("FILO_LOCAL_BASE_URL", bad_url)
+    with pytest.raises(ValueError, match="http:// or https://"):
+        _conversation_model(store, "local:qwen")
+    assert _local_model_names() == []
+    assert "invalid URL" in _local_endpoint_report()
+
+    monkeypatch.delenv("FILO_LOCAL_BASE_URL", raising=False)
+    monkeypatch.setenv("OLLAMA_BASE_URL", bad_url)
+    with pytest.raises(ValueError, match="http:// or https://"):
+        _conversation_model(store, "ollama:qwen")
+
+    # End-to-end CLI returns clean exit code 2 without traceback.
+    state = store.load_app_state()
+    state.default_model = "ollama:qwen"
+    state.embedding_model = DEFAULT_EMBEDDING_MODEL
+    store.save_app_state(state)
+    monkeypatch.setattr("filo.cli._default_embedder", lambda **_: object())
+    assert main(["--data-dir", str(tmp_path), "chat", "--plain"]) == 2
+    assert "Configuration error" in capsys.readouterr().out  # type: ignore[attr-defined]
+
+
+def test_cleartext_local_api_key_warns_only_for_non_loopback_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = MemoryStore(tmp_path)
+    monkeypatch.setenv("FILO_LOCAL_API_KEY", "secret-local-key")
+
+    monkeypatch.setenv("FILO_LOCAL_BASE_URL", "http://rig.invalid:8080/v1")
+    _conversation_model(store, "local:qwen")
+    stderr = capsys.readouterr().err
+    assert "FILO_LOCAL_API_KEY" in stderr
+    assert "cleartext" in stderr
+    assert "secret-local-key" not in stderr
+
+    for safe_url in (
+        "https://rig.invalid:8080/v1",
+        "http://localhost:8080/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:8080/v1",
+    ):
+        monkeypatch.setenv("FILO_LOCAL_BASE_URL", safe_url)
+        _conversation_model(store, "local:qwen")
+        assert capsys.readouterr().err == ""
+
+
+def test_telegram_service_uninstall_passes_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[Path | None] = []
+    monkeypatch.setattr(
+        "filo.cli.telegram_service.uninstall",
+        lambda *, data_dir=None: captured.append(data_dir) or True,
+    )
+
+    assert main(["--data-dir", str(tmp_path), "telegram-service", "uninstall"]) == 0
+    assert captured == [tmp_path.resolve()]
+
+
+def test_context_window_detection_covers_cloud_ollama_local_and_openrouter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Cloud models via genai-prices lookup_context_window (no HTTP).
+    assert _model_context_window("deepseek:deepseek-chat") == 64_000
+    assert _model_context_window("openai:gpt-6.2-sol") == MAX_CONTEXT_WINDOW_TOKENS
+    assert _model_context_window("anthropic:claude-sonnet-5-6") == MAX_CONTEXT_WINDOW_TOKENS
+
+    # 2. Ollama: derives origin from OLLAMA_BASE_URL; /api/ps wins over /api/show.
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama-box:11434/v1")
+    seen_urls: list[str] = []
+
+    def ollama_ps_handler(request: httpx2.Request) -> httpx2.Response:
+        seen_urls.append(str(request.url))
+        if request.url.path == "/api/ps":
+            return httpx2.Response(
+                200,
+                json={"models": [{"name": "qwen3:latest", "context_length": 40_960}]},
+            )
+        return httpx2.Response(404)
+
+    monkeypatch.setattr("filo.cli._http_client", _mock_http_client(ollama_ps_handler))
+    assert _model_context_window("ollama:qwen3") == 40_960
+    assert seen_urls == ["http://ollama-box:11434/api/ps"]
+
+    # Ollama: /api/show parameters num_ctx beats model_info.
+    def ollama_num_ctx_handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/ps":
+            return httpx2.Response(200, json={"models": []})
+        return httpx2.Response(
+            200,
+            json={
+                "parameters": "temperature 0.7\nnum_ctx 32768\n",
+                "model_info": {"qwen.context_length": 131_072},
+            },
+        )
+
+    monkeypatch.setattr("filo.cli._http_client", _mock_http_client(ollama_num_ctx_handler))
+    assert _model_context_window("ollama:qwen3") == 32_768
+
+    # 3. local: llama.cpp /props -> default_generation_settings.n_ctx.
+    monkeypatch.setenv("FILO_LOCAL_BASE_URL", "http://localhost:8080/v1")
+    monkeypatch.delenv("FILO_LOCAL_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "filo.cli._http_client",
+        _mock_http_client(
+            lambda req: (
+                httpx2.Response(200, json={"default_generation_settings": {"n_ctx": 24_576}})
+                if req.url.path == "/props"
+                else httpx2.Response(404)
+            )
+        ),
+    )
+    assert _model_context_window("local:llama") == 24_576
+
+    # local: LM Studio /api/v0/models prefers loaded_context_length over max_context_length.
+    monkeypatch.setattr(
+        "filo.cli._http_client",
+        _mock_http_client(
+            lambda req: (
+                httpx2.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "qwen-lms",
+                                "loaded_context_length": 16_384,
+                                "max_context_length": 65_536,
+                            }
+                        ]
+                    },
+                )
+                if req.url.path == "/api/v0/models"
+                else httpx2.Response(404)
+            )
+        ),
+    )
+    assert _model_context_window("local:qwen-lms") == 16_384
+
+    # local: vLLM /v1/models max_model_len.
+    monkeypatch.setattr(
+        "filo.cli._http_client",
+        _mock_http_client(
+            lambda req: (
+                httpx2.Response(
+                    200,
+                    json={"data": [{"id": "vllm-model", "max_model_len": 49_152}]},
+                )
+                if req.url.path == "/v1/models"
+                else httpx2.Response(404)
+            )
+        ),
+    )
+    assert _model_context_window("local:vllm-model") == 49_152
+
+    # local: all probes fail soft to MAX_CONTEXT_WINDOW_TOKENS.
+    monkeypatch.setattr(
+        "filo.cli._http_client",
+        _mock_http_client(lambda req: httpx2.Response(404)),
+    )
+    assert _model_context_window("local:unknown") == MAX_CONTEXT_WINDOW_TOKENS
+
+    # 4. openrouter: /api/v1/models fallback and soft failure.
+    monkeypatch.setattr(
+        "filo.cli._http_client",
+        _mock_http_client(
+            lambda req: httpx2.Response(
+                200,
+                json={"data": [{"id": "custom/small-ctx", "context_length": 32_768}]},
+            )
+        ),
+    )
+    assert _model_context_window("openrouter:custom/small-ctx") == 32_768
+    monkeypatch.setattr(
+        "filo.cli._http_client",
+        _mock_http_client(lambda req: httpx2.Response(503)),
+    )
+    assert _model_context_window("openrouter:custom/missing") == MAX_CONTEXT_WINDOW_TOKENS
+
+
+def test_export_output_uses_atomic_owner_only_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = MemoryStore(tmp_path / "data")
+    session = store.start_session()
+    store.save_turn(session, "Hello", "Hi there", [])
+    out_file = tmp_path / "export.json"
+
+    assert main(["--data-dir", str(tmp_path / "data"), "export", "--output", str(out_file)]) == 0
+    assert out_file.exists()
+    assert not list(tmp_path.glob("*.tmp"))
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["messages"][0]["content"] == "Hello"
+    if sys.platform != "win32":
+        assert out_file.stat().st_mode & 0o777 == 0o600
+    assert f"Exported to {out_file}" in capsys.readouterr().out
+
+
+def test_doctor_reports_provider_key_permissions_and_linux_linger_without_leaking_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _paired_telegram(tmp_path)
+    state = store.load_app_state()
+    state.default_model = "anthropic:claude-sonnet-5-6"
+    store.save_app_state(state)
+    store.save_secret("anthropic_api_key", b"sk-ant-super-secret-value")
+    monkeypatch.setattr(
+        "filo.cli.telegram_service.status",
+        lambda: SimpleNamespace(installed=True, running=True, detail=""),
+    )
+    monkeypatch.setattr("filo.cli.telegram_service.linux_linger_status", lambda: False)
+    # Must make zero HTTP calls.
+    monkeypatch.setattr(
+        "filo.cli._http_client",
+        lambda **_: pytest.fail("doctor must not make network calls for cloud models"),
+    )
+
+    assert main(["--data-dir", str(tmp_path), "doctor"]) == 0
+
+    output = capsys.readouterr().out
+    assert "Provider API key: configured (Anthropic API key, encrypted store)" in output
+    assert "sk-ant-super-secret-value" not in output
+    assert "File permissions:" in output
+    assert "memory.key" in output
+    assert "filo.db" in output
+    assert "Linux systemd linger: disabled" in output
+    assert "loginctl enable-linger" in output
+
+
+def test_permission_hygiene_report_flags_broad_posix_modes(tmp_path: Path) -> None:
+    key_file = tmp_path / "memory.key"
+    db_file = tmp_path / "filo.db"
+    key_file.write_bytes(b"k")
+    db_file.write_bytes(b"d")
+
+    if sys.platform != "win32":
+        key_file.chmod(0o644)
+        db_file.chmod(0o600)
+        report = _permission_hygiene_report(tmp_path, platform="linux")
+        assert "memory.key too broad (0644; expected 0600)" in report
+        assert "filo.db ok (0600)" in report
+    else:
+        win_report = _permission_hygiene_report(tmp_path, platform="win32")
+        assert "memory.key ok (Windows NTFS owner-only)" in win_report
+        assert "filo.db ok (Windows NTFS owner-only)" in win_report
+
+
+def test_report_failure_passes_model_and_locale_for_provider_aware_notices(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    state = store.load_app_state()
+    state.default_model = "anthropic:claude-sonnet-5-6"
+    store.save_app_state(state)
+    session = SimpleNamespace(
+        model="anthropic:claude-sonnet-5-6",
+        locale="it-IT",
+        memory_mode=MemoryMode.STANDARD,
+    )
+    error = ModelHTTPError(
+        status_code=401,
+        model_name="claude-sonnet-5-6",
+        body={"error": {"type": "authentication_error", "message": "invalid x-api-key"}},
+    )
+
+    notice = _report_failure(error, session, store)  # type: ignore[arg-type]
+
+    assert "Anthropic" in notice
+    assert "/crisis mostra i contatti di emergenza" in notice
+    assert store.last_failure()["kind"] == "login"  # type: ignore[index]
+
+
+def test_slash_views_format_case_memory_sessions_and_interventions_cleanly(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    msg_id = store.save_turn(session, "I postpone calls when tired.", "Let us look at that.", [])
+    claim = store.add_user_reports(
+        [
+            UserReport(
+                kind=MemoryKind.PATTERN,
+                content="I postpone calls when tired.",
+                evidence_quote="I postpone calls when tired.",
+            )
+        ],
+        msg_id,
+        "I postpone calls when tired.",
+    )[0]
+    store.save_formulation_links({"presenting_concerns": [claim.id]})
+    store.create_intervention(
+        skill="take-a-small-step",
+        description="Make one two-minute call",
+        state=InterventionState.AGREED,
+        linked_claim_ids=[claim.id],
+        evidence_message_id=msg_id,
+        consent_quote="I postpone calls when tired.",
+        evidence_text="I postpone calls when tired.",
+    )
+    fake_session = SimpleNamespace(memory=store, locale="en-US")
+
+    for cmd, heading in (
+        ("/case", "SHARED FORMULATION"),
+        ("/memory", "ACTIVE MEMORY"),
+        ("/sessions", "SESSIONS"),
+        (f"/sessions {session.id}", f"SESSION {session.id}"),
+        ("/interventions", "INTERVENTIONS"),
+    ):
+        lines: list[str] = []
+        assert _chat_command(cmd, fake_session, store, output=lines.append) is True  # type: ignore[arg-type]
+        rendered = "\n".join(lines)
+        assert heading in rendered
+        assert not rendered.lstrip().startswith(("{", "["))
+
+
+def test_tui_wires_defer_consolidation_true_and_plain_keeps_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = MemoryStore(tmp_path)
+    state = store.load_app_state()
+    state.default_model = "test"
+    state.embedding_model = DEFAULT_EMBEDDING_MODEL
+    store.save_app_state(state)
+    seen: list[bool] = []
+
+    def capture_session(*_args: object, defer_consolidation: bool = False, **_kwargs: object):
+        seen.append(defer_consolidation)
+        return object()
+
+    monkeypatch.setattr("filo.cli._default_embedder", lambda **_: object())
+    monkeypatch.setattr("filo.cli._verify_embedding_inference", lambda *_: 1024)
+    monkeypatch.setattr("filo.cli.ChatSession", capture_session)
+    monkeypatch.setattr("filo.cli._chat", lambda *_: 0)
+    monkeypatch.setattr("filo.cli._chat_tui", lambda *_: 0)
+
+    monkeypatch.setattr("filo.cli._uses_tui", lambda _: True)
+    assert main(["--data-dir", str(tmp_path), "chat"]) == 0
+    monkeypatch.setattr("filo.cli._uses_tui", lambda _: False)
+    assert main(["--data-dir", str(tmp_path), "chat", "--plain"]) == 0
+
+    assert seen == [True, False]

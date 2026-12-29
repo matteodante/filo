@@ -2,22 +2,26 @@
 
 import argparse
 import errno
+import ipaddress
 import json
 import os
+import re
 import secrets
+import stat
 import sys
 import threading
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
-from urllib.request import Request, urlopen
+from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
+import httpx2
 import questionary
 from huggingface_hub import HfApi, scan_cache_dir, snapshot_download
 from huggingface_hub.errors import CacheNotFound
@@ -29,19 +33,29 @@ from pydantic_ai.embeddings import (
     infer_embedding_model,
 )
 from pydantic_ai.embeddings.result import EmbedInputType
-from pydantic_ai.models import Model
+from pydantic_ai.models import Model, lookup_context_window
 from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
+from pydantic_ai.models.google import GoogleModel, GoogleModelSettings
+from pydantic_ai.models.ollama import OllamaModel
 from pydantic_ai.models.openai import (
     OpenAIChatModel,
     OpenAIChatModelSettings,
     OpenAIResponsesModel,
     OpenAIResponsesModelSettings,
 )
+from pydantic_ai.models.openrouter import OpenRouterModel, OpenRouterModelSettings
+from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.google import GoogleProvider
+from pydantic_ai.providers.ollama import OllamaProvider
 from pydantic_ai.providers.openai import OpenAIProvider
+from pydantic_ai.providers.openrouter import OpenRouterProvider
+from pydantic_ai.settings import ModelSettings
 from rich.console import Console
 from rich.live import Live
 
 from filo import telegram_service
+from filo._fs import atomic_write_text
 from filo.auth import (
     AuthError,
     codex_model,
@@ -92,12 +106,45 @@ PROVIDER_SECRETS = {
     "anthropic:": ("anthropic_api_key", "ANTHROPIC_API_KEY", "Anthropic API key"),
     "google:": ("google_api_key", "GOOGLE_API_KEY", "Google API key"),
     "openrouter:": ("openrouter_api_key", "OPENROUTER_API_KEY", "OpenRouter API key"),
+    "deepseek:": ("deepseek_api_key", "DEEPSEEK_API_KEY", "DeepSeek API key"),
 }
 LOCAL_PREFIX = "local:"
 LOCAL_BASE_URL_ENV = "FILO_LOCAL_BASE_URL"
 LOCAL_BASE_URL_DEFAULT = "http://localhost:8080/v1"
 LOCAL_API_KEY_ENV = "FILO_LOCAL_API_KEY"
-LOCAL_REASONING_EFFORT = "xhigh"
+LOCAL_REASONING_EFFORT_ENV = "FILO_LOCAL_REASONING_EFFORT"
+OLLAMA_PREFIX = "ollama:"
+OLLAMA_BASE_URL_ENV = "OLLAMA_BASE_URL"
+OLLAMA_BASE_URL_DEFAULT = "http://localhost:11434/v1"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+HTTP_PROBE_TIMEOUT_SECONDS = 2.0
+TIER_1_MODELS: tuple[tuple[str, str], ...] = (
+    ("Tier 1 (Evaluated Alpha) · ChatGPT Plus/Pro — GPT-6.2 Sol", DEFAULT_CODEX_MODEL),
+)
+TIER_2_MODELS: tuple[tuple[str, str], ...] = (
+    (
+        "Tier 2 (API key — unevaluated) · Anthropic — Claude Sonnet 5.6",
+        "anthropic:claude-sonnet-5-6",
+    ),
+    (
+        "Tier 2 (API key — unevaluated) · Anthropic — Claude Opus 5.6",
+        "anthropic:claude-opus-5-6",
+    ),
+    ("Tier 2 (API key — unevaluated) · OpenAI — GPT-6.2 Sol", "openai:gpt-6.2-sol"),
+    (
+        "Tier 2 (API key — unevaluated) · Google Gemini — Gemini 4 Carbon",
+        "google:gemini-4-carbon",
+    ),
+    (
+        "Tier 2 (API key — unevaluated) · Google Gemini — Gemini Helium",
+        "google:gemini-helium",
+    ),
+    (
+        "Tier 2 (API key — unevaluated) · OpenRouter — Claude Sonnet 5.6",
+        "openrouter:anthropic/claude-sonnet-5-6",
+    ),
+    ("Tier 2 (API key — unevaluated) · DeepSeek — DeepSeek Chat", "deepseek:deepseek-chat"),
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -269,12 +316,17 @@ def _main(argv: Sequence[str] | None = None) -> int:
         memory = "initialized" if database_exists else "not initialized"
         print(f"Protocol: {pack.id} ({pack.status})")
         print(f"Memory: {args.data_dir} ({memory})")
+        if database_exists or (args.data_dir / "memory.key").exists():
+            print(f"File permissions: {_permission_hygiene_report(args.data_dir)}")
         print(f"Model: {model}")
         if state and state.default_model:
             print(
                 "Conversation context: "
                 f"{state.default_context_window_tokens or MAX_CONTEXT_WINDOW_TOKENS} tokens"
             )
+            key_report = _provider_key_report(store, state.default_model)
+            if key_report is not None:
+                print(f"Provider API key: {key_report}")
         semantic_configuration = (
             "configured"
             if state and state.embedding_model == DEFAULT_EMBEDDING_MODEL
@@ -296,6 +348,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
         print(f"Telegram: {telegram}")
         if telegram == "configured":
             print(f"Telegram service: {_service_report()}")
+            linger = telegram_service.linux_linger_status()
+            if linger is True:
+                print("Linux systemd linger: enabled")
+            elif linger is False:
+                print(
+                    "Linux systemd linger: disabled — run `loginctl enable-linger` so the "
+                    "Telegram service keeps running after logout."
+                )
             legacy = telegram_service.legacy_definition()
             if legacy is not None:
                 print(
@@ -372,7 +432,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     if args.command == "export":
         content = json.dumps(store.export(), ensure_ascii=False, separators=(",", ":"))
         if args.output:
-            args.output.write_text(content + "\n", encoding="utf-8")
+            atomic_write_text(args.output, content + "\n", encoding="utf-8")
             print(f"Exported to {args.output}")
         else:
             print(content)
@@ -422,14 +482,14 @@ def _conversation(args: argparse.Namespace, store: MemoryStore, pack: ProtocolPa
     if not selected_model:
         print("Missing model. Run `filo setup` or pass --model.")
         return 2
-    _load_provider_secret(store, selected_model)
     locale = args.locale or state.default_locale or "en-US"
     try:
         model = _conversation_model(store, selected_model, check_login=not listener)
-        if selected_model.startswith("ollama:"):
-            os.environ["OLLAMA_BASE_URL"] = "http://localhost:11434/v1"
     except AuthError as error:
         print(f"Authentication error: {error}")
+        return 2
+    except ValueError as error:
+        print(f"Configuration error: {error}")
         return 2
     model_context_window = (
         state.default_context_window_tokens if selected_model == state.default_model else None
@@ -451,6 +511,7 @@ def _conversation(args: argparse.Namespace, store: MemoryStore, pack: ProtocolPa
         if memory_mode is MemoryMode.EPHEMERAL
         else store
     )
+    use_tui = args.command == "chat" and _uses_tui(args)
     try:
         session = ChatSession(
             model,
@@ -460,12 +521,13 @@ def _conversation(args: argparse.Namespace, store: MemoryStore, pack: ProtocolPa
             context_window_tokens=context_window_tokens,
             memory_mode=memory_mode,
             deletion_epoch=store.telegram_output_epoch,
+            defer_consolidation=use_tui,
         )
     except ValueError as error:
         print(f"Context configuration error: {error}")
         return 2
     if args.command == "chat":
-        if not _uses_tui(args):
+        if not use_tui:
             return _chat(session, store)
         return _chat_tui(session, store)
     token_payload = store.load_secret(TELEGRAM_SECRET)
@@ -498,7 +560,7 @@ def _telegram_service(args: argparse.Namespace, database_exists: bool) -> int:
                 print(current.detail)
             return 0 if current.running else 1
         if args.service_command == "uninstall":
-            removed = telegram_service.uninstall()
+            removed = telegram_service.uninstall(data_dir=args.data_dir.resolve())
             print(
                 "Telegram background service removed."
                 if removed
@@ -547,15 +609,20 @@ def _install_telegram_service(args: argparse.Namespace) -> Path | str:
         str(args.protocol.resolve()),
         "telegram",
     ]
-    return telegram_service.install(
-        command,
-        args.data_dir.resolve(),
-        environment={
+    try:
+        environment = {
             LOCAL_BASE_URL_ENV: _local_base_url(),
+            OLLAMA_BASE_URL_ENV: _ollama_base_url(),
             # Service output goes to a file, where Python block-buffers it and
             # diagnostics surface minutes late or vanish on a crash.
             "PYTHONUNBUFFERED": "1",
-        },
+        }
+    except ValueError as error:
+        raise telegram_service.TelegramServiceError(str(error)) from error
+    return telegram_service.install(
+        command,
+        args.data_dir.resolve(),
+        environment=environment,
     )
 
 
@@ -700,18 +767,38 @@ def _setup(store: MemoryStore, args: argparse.Namespace) -> int:
 def _select_model() -> str:
     local_models = _local_model_names()
     choices = [
-        questionary.Choice(f"Local server — {name}", value=f"{LOCAL_PREFIX}{name}")
+        questionary.Choice(
+            f"Tier 3 (Local — unevaluated) · Local server — {name}",
+            value=f"{LOCAL_PREFIX}{name}",
+        )
         for name in local_models
     ]
-    choices.append(questionary.Choice("ChatGPT Plus/Pro — GPT-6.2 Sol", value=DEFAULT_CODEX_MODEL))
+    choices.extend(questionary.Choice(label, value=value) for label, value in TIER_1_MODELS)
+    choices.extend(questionary.Choice(label, value=value) for label, value in TIER_2_MODELS)
+    choices.append(
+        questionary.Choice(
+            "Tier 3 (Local — unevaluated) · Ollama — local model",
+            value=OLLAMA_PREFIX,
+        )
+    )
     default = choices[0].value
-    return _ask(
+    selected = _ask(
         questionary.select(
             "Model provider",
             choices=choices,
             default=default,
         )
     )
+    if selected == OLLAMA_PREFIX:
+        model_name = _ask(
+            questionary.text(
+                "Ollama model name",
+                instruction="For example: qwen3:8b or llama3.3",
+                validate=lambda value: bool(value.strip()),
+            )
+        ).strip()
+        return f"{OLLAMA_PREFIX}{model_name}"
+    return selected
 
 
 def _prompt_provider_secret(
@@ -735,14 +822,14 @@ def _prompt_provider_secret(
     return secret_name, payload
 
 
-def _load_provider_secret(store: MemoryStore, model: str) -> None:
+def _load_provider_secret(store: MemoryStore, model: str) -> str | None:
+    """Return the decrypted API key for ``model`` without exporting it to ``os.environ``."""
     config = _provider_secret_config(model)
     if config is None:
-        return
-    secret_name, environment_name, _ = config
+        return None
+    secret_name, _, _ = config
     payload = store.load_secret(secret_name)
-    if payload:
-        os.environ[environment_name] = payload.decode()
+    return payload.decode() if payload else None
 
 
 def _provider_secret_config(model: str) -> tuple[str, str, str] | None:
@@ -757,35 +844,169 @@ def _conversation_model(store: MemoryStore, model: str, *, check_login: bool = T
         return codex_model(store, model.removeprefix("codex:"), check_login=check_login)
     if model.startswith(LOCAL_PREFIX):
         return _local_model(model.removeprefix(LOCAL_PREFIX))
+    if model.startswith(OLLAMA_PREFIX):
+        ollama_base_url = _ollama_base_url()
+        os.environ.setdefault(OLLAMA_BASE_URL_ENV, ollama_base_url)
+        return OllamaModel(
+            model.removeprefix(OLLAMA_PREFIX),
+            provider=OllamaProvider(base_url=ollama_base_url),
+            settings=ModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+        )
+    api_key = _load_provider_secret(store, model)
     if model.startswith("openai:"):
         model_name = model.removeprefix("openai:")
         return OpenAIResponsesModel(
             model_name,
-            settings=OpenAIResponsesModelSettings(openai_store=False),
+            provider=OpenAIProvider(api_key=api_key),
+            settings=OpenAIResponsesModelSettings(
+                openai_store=False,
+                max_tokens=MAX_REQUEST_OUTPUT_TOKENS,
+            ),
         )
     if model.startswith("anthropic:"):
         # PydanticAI otherwise asks for the model's whole maximum output, beyond the
         # context window's output reserve.
         return AnthropicModel(
             model.removeprefix("anthropic:"),
+            provider=AnthropicProvider(api_key=api_key),
             settings=AnthropicModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+        )
+    if model.startswith("google:"):
+        return GoogleModel(
+            model.removeprefix("google:"),
+            provider=GoogleProvider(api_key=api_key),
+            settings=GoogleModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+        )
+    if model.startswith("openrouter:"):
+        return OpenRouterModel(
+            model.removeprefix("openrouter:"),
+            provider=OpenRouterProvider(api_key=api_key),
+            settings=OpenRouterModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
+        )
+    if model.startswith("deepseek:"):
+        return OpenAIChatModel(
+            model.removeprefix("deepseek:"),
+            provider=DeepSeekProvider(api_key=api_key),
+            settings=OpenAIChatModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS),
         )
     return model
 
 
+def _validated_http_url(url: str, *, env_name: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{env_name} must use http:// or https:// with a host (got {url!r}).")
+    return url
+
+
 def _local_base_url() -> str:
-    return os.getenv(LOCAL_BASE_URL_ENV, "").strip() or LOCAL_BASE_URL_DEFAULT
+    raw = os.getenv(LOCAL_BASE_URL_ENV, "").strip() or LOCAL_BASE_URL_DEFAULT
+    return _validated_http_url(raw, env_name=LOCAL_BASE_URL_ENV)
+
+
+def _ollama_base_url() -> str:
+    raw = os.getenv(OLLAMA_BASE_URL_ENV, "").strip() or OLLAMA_BASE_URL_DEFAULT
+    return _validated_http_url(raw, env_name=OLLAMA_BASE_URL_ENV)
+
+
+def _is_loopback_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip().lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _warn_cleartext_local_key(base_url: str, api_key: str) -> None:
+    if not api_key:
+        return
+    parsed = urlsplit(base_url)
+    if parsed.scheme.lower() == "http" and not _is_loopback_host(parsed.hostname):
+        print(
+            f"Warning: {LOCAL_API_KEY_ENV} is configured for non-loopback HTTP endpoint "
+            f"{parsed.hostname}; the key will be sent in cleartext. Use https:// or a loopback "
+            "address instead.",
+            file=sys.stderr,
+        )
+
+
+def _endpoint_root(base_url: str) -> str:
+    parsed = urlsplit(base_url)
+    path = parsed.path.rstrip("/")
+    if path.endswith("/v1"):
+        path = path[:-3]
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def _url_origin(base_url: str) -> str:
+    parsed = urlsplit(base_url)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _http_client(
+    *,
+    timeout: float = HTTP_PROBE_TIMEOUT_SECONDS,
+    headers: dict[str, str] | None = None,
+) -> httpx2.Client:
+    return httpx2.Client(
+        timeout=httpx2.Timeout(timeout, connect=timeout),
+        headers=headers,
+        follow_redirects=False,
+    )
 
 
 def _local_model(model_name: str) -> OpenAIChatModel:
+    base_url = _local_base_url()
+    raw_api_key = os.getenv(LOCAL_API_KEY_ENV, "").strip()
+    _warn_cleartext_local_key(base_url, raw_api_key)
+    settings = OpenAIChatModelSettings(max_tokens=MAX_REQUEST_OUTPUT_TOKENS)
+    effort = os.getenv(LOCAL_REASONING_EFFORT_ENV, "").strip()
+    if effort:
+        settings["openai_reasoning_effort"] = cast(Any, effort)
     return OpenAIChatModel(
         model_name,
         provider=OpenAIProvider(
-            base_url=_local_base_url(),
-            api_key=os.getenv(LOCAL_API_KEY_ENV, "").strip() or "local",
+            base_url=base_url,
+            api_key=raw_api_key or "local",
         ),
-        settings=OpenAIChatModelSettings(openai_reasoning_effort=LOCAL_REASONING_EFFORT),
+        settings=settings,
     )
+
+
+def _provider_key_report(store: MemoryStore | None, model: str) -> str | None:
+    config = _provider_secret_config(model)
+    if config is None:
+        return None
+    secret_name, env_name, label = config
+    if store is not None and store.load_secret(secret_name):
+        return f"configured ({label}, encrypted store)"
+    if os.getenv(env_name, "").strip():
+        return f"configured ({label}, environment {env_name})"
+    if model.startswith("google:") and os.getenv("GEMINI_API_KEY", "").strip():
+        return f"configured ({label}, environment GEMINI_API_KEY)"
+    return f"missing ({label}; run `filo setup` or set {env_name})"
+
+
+def _permission_hygiene_report(data_dir: Path, *, platform: str = sys.platform) -> str:
+    checks: list[str] = []
+    for filename in ("memory.key", "filo.db"):
+        path = data_dir / filename
+        if not path.exists():
+            checks.append(f"{filename} missing")
+            continue
+        if platform == "win32":
+            checks.append(f"{filename} ok (Windows NTFS owner-only)")
+        else:
+            mode = stat.S_IMODE(path.stat().st_mode)
+            if mode & 0o077 == 0:
+                checks.append(f"{filename} ok ({mode:04o})")
+            else:
+                checks.append(f"{filename} too broad ({mode:04o}; expected 0600)")
+    return ", ".join(checks)
 
 
 def _login_report(store: MemoryStore) -> str:
@@ -811,6 +1032,22 @@ def _service_report() -> str:
     return "running" if current.running else "installed but not running"
 
 
+def _error_errno(error: BaseException) -> int | None:
+    current: BaseException | None = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        code = getattr(current, "errno", None)
+        if isinstance(code, int):
+            return code
+        reason = getattr(current, "reason", None)
+        if isinstance(reason, BaseException):
+            current = reason
+            continue
+        current = current.__cause__ or current.__context__
+    return None
+
+
 def _local_endpoint_report() -> str:
     """Describe whether the configured `local:` server answers.
 
@@ -821,14 +1058,20 @@ def _local_endpoint_report() -> str:
     that answers fine from a shell, so name it rather than leaving it to
     reappear later as an opaque model error.
     """
-    base = _local_base_url()
     try:
-        with urlopen(f"{base.rstrip('/')}/models", timeout=5):
+        base = _local_base_url()
+    except ValueError as error:
+        return f"invalid URL — {error}"
+    raw_api_key = os.getenv(LOCAL_API_KEY_ENV, "").strip()
+    _warn_cleartext_local_key(base, raw_api_key)
+    headers = {"Authorization": f"Bearer {raw_api_key}"} if raw_api_key else None
+    try:
+        with _http_client(headers=headers) as client:
+            response = client.get(f"{base.rstrip('/')}/models")
+            response.raise_for_status()
             return f"{base} reachable"
-    except OSError as error:
-        reason = getattr(error, "reason", None)
-        code = getattr(reason, "errno", None) or getattr(error, "errno", None)
-        if code == errno.EHOSTUNREACH:
+    except (httpx2.HTTPError, OSError) as error:
+        if _error_errno(error) == errno.EHOSTUNREACH:
             return (
                 f"{base} unreachable — no route to host. A background service may "
                 "lack macOS local network permission; see AGENTS.md."
@@ -838,9 +1081,20 @@ def _local_endpoint_report() -> str:
 
 def _local_model_names() -> list[str]:
     try:
-        with urlopen(f"{_local_base_url().rstrip('/')}/models", timeout=2) as response:
-            payload = json.load(response)
-    except (OSError, ValueError, TypeError):
+        base = _local_base_url()
+    except ValueError:
+        return []
+    raw_api_key = os.getenv(LOCAL_API_KEY_ENV, "").strip()
+    _warn_cleartext_local_key(base, raw_api_key)
+    headers = {"Authorization": f"Bearer {raw_api_key}"} if raw_api_key else None
+    try:
+        with _http_client(headers=headers) as client:
+            response = client.get(f"{base.rstrip('/')}/models")
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx2.HTTPError, OSError, ValueError, TypeError):
+        return []
+    if not isinstance(payload, dict):
         return []
     entries = payload.get("data")
     if not isinstance(entries, list):
@@ -852,35 +1106,186 @@ def _local_model_names() -> list[str]:
     ]
 
 
+def _positive_int(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 def _model_context_window(model: str) -> int:
-    if model.startswith("ollama:"):
-        detected = _ollama_context_window(model.removeprefix("ollama:"))
-        if detected is not None:
-            return min(detected, MAX_CONTEXT_WINDOW_TOKENS)
+    detected: int | None = None
+    if model.startswith(OLLAMA_PREFIX):
+        detected = _ollama_context_window(model.removeprefix(OLLAMA_PREFIX))
+    elif model.startswith(LOCAL_PREFIX):
+        detected = _local_context_window(model.removeprefix(LOCAL_PREFIX))
+    elif model.startswith("openrouter:"):
+        detected = _openrouter_context_window(model.removeprefix("openrouter:"))
+    else:
+        detected = _lookup_cloud_context_window(model)
+    if detected is not None and detected > 0:
+        return min(detected, MAX_CONTEXT_WINDOW_TOKENS)
     return MAX_CONTEXT_WINDOW_TOKENS
 
 
-def _ollama_context_window(model: str) -> int | None:
-    request = Request(
-        "http://localhost:11434/api/show",
-        data=json.dumps({"model": model}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=2) as response:
-            payload = json.load(response)
-    except (OSError, ValueError, TypeError):
+def _lookup_cloud_context_window(model: str) -> int | None:
+    provider_name: str | None = None
+    model_name = model
+    if ":" in model:
+        prefix, _, rest = model.partition(":")
+        model_name = rest
+        provider_name = "openai" if prefix == "codex" else prefix
+    if not model_name:
         return None
-    model_info = payload.get("model_info")
+    try:
+        found = lookup_context_window(model_name, provider_name=provider_name)
+    except Exception:
+        return None
+    return _positive_int(found)
+
+
+def _ollama_model_matches(candidate: object, target: str) -> bool:
+    if not isinstance(candidate, str) or not candidate:
+        return False
+    if candidate == target:
+        return True
+    return candidate.removesuffix(":latest") == target.removesuffix(":latest")
+
+
+def _parse_ollama_num_ctx(parameters: object) -> int | None:
+    if isinstance(parameters, dict):
+        return _positive_int(parameters.get("num_ctx"))
+    if not isinstance(parameters, str):
+        return None
+    match = re.search(r"(?m)^\s*num_ctx\s+(\d+)\b", parameters)
+    if match:
+        return _positive_int(int(match.group(1)))
+    return None
+
+
+def _ollama_context_window(model: str) -> int | None:
+    try:
+        base_url = _ollama_base_url()
+    except ValueError:
+        return None
+    origin = _url_origin(base_url)
+    with _http_client() as client:
+        try:
+            ps_response = client.get(f"{origin}/api/ps")
+            ps_response.raise_for_status()
+            ps_payload = ps_response.json()
+        except (httpx2.HTTPError, OSError, ValueError, TypeError):
+            ps_payload = None
+        if isinstance(ps_payload, dict) and isinstance(ps_payload.get("models"), list):
+            for entry in ps_payload["models"]:
+                if not isinstance(entry, dict):
+                    continue
+                if _ollama_model_matches(entry.get("name"), model) or _ollama_model_matches(
+                    entry.get("model"), model
+                ):
+                    length = _positive_int(entry.get("context_length"))
+                    if length is not None:
+                        return length
+        try:
+            show_response = client.post(f"{origin}/api/show", json={"model": model})
+            show_response.raise_for_status()
+            show_payload = show_response.json()
+        except (httpx2.HTTPError, OSError, ValueError, TypeError):
+            return None
+    if not isinstance(show_payload, dict):
+        return None
+    num_ctx = _parse_ollama_num_ctx(show_payload.get("parameters"))
+    if num_ctx is not None:
+        return num_ctx
+    model_info = show_payload.get("model_info")
     if not isinstance(model_info, dict):
         return None
     values = [
-        value
+        length
         for key, value in model_info.items()
-        if key.endswith(".context_length") and isinstance(value, int)
+        if key.endswith(".context_length") and (length := _positive_int(value)) is not None
     ]
     return max(values) if values else None
+
+
+def _local_context_window(model: str) -> int | None:
+    try:
+        base_url = _local_base_url()
+    except ValueError:
+        return None
+    raw_api_key = os.getenv(LOCAL_API_KEY_ENV, "").strip()
+    _warn_cleartext_local_key(base_url, raw_api_key)
+    headers = {"Authorization": f"Bearer {raw_api_key}"} if raw_api_key else None
+    root = _endpoint_root(base_url)
+    with _http_client(headers=headers) as client:
+        # llama.cpp: GET /props -> default_generation_settings.n_ctx
+        try:
+            response = client.get(f"{root}/props")
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict):
+                settings = payload.get("default_generation_settings")
+                if isinstance(settings, dict):
+                    n_ctx = _positive_int(settings.get("n_ctx"))
+                    if n_ctx is not None:
+                        return n_ctx
+        except (httpx2.HTTPError, OSError, ValueError, TypeError):
+            pass
+        # LM Studio: GET /api/v0/models -> loaded_context_length over max_context_length
+        try:
+            response = client.get(f"{root}/api/v0/models")
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                for entry in payload["data"]:
+                    if not isinstance(entry, dict) or entry.get("id") != model:
+                        continue
+                    loaded = _positive_int(entry.get("loaded_context_length"))
+                    if loaded is not None:
+                        return loaded
+                    maximum = _positive_int(entry.get("max_context_length"))
+                    if maximum is not None:
+                        return maximum
+        except (httpx2.HTTPError, OSError, ValueError, TypeError):
+            pass
+        # vLLM / OpenAI-compatible: GET /v1/models -> max_model_len
+        try:
+            response = client.get(f"{base_url.rstrip('/')}/models")
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                for entry in payload["data"]:
+                    if not isinstance(entry, dict) or entry.get("id") != model:
+                        continue
+                    max_len = _positive_int(entry.get("max_model_len"))
+                    if max_len is not None:
+                        return max_len
+        except (httpx2.HTTPError, OSError, ValueError, TypeError):
+            pass
+    return None
+
+
+def _openrouter_context_window(model: str) -> int | None:
+    try:
+        found = lookup_context_window(model, provider_name="openrouter")
+    except Exception:
+        found = None
+    if (length := _positive_int(found)) is not None:
+        return length
+    try:
+        with _http_client() as client:
+            response = client.get(OPENROUTER_MODELS_URL)
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx2.HTTPError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        return None
+    for entry in payload["data"]:
+        if isinstance(entry, dict) and entry.get("id") == model:
+            length = _positive_int(entry.get("context_length"))
+            if length is not None:
+                return length
+    return None
 
 
 def _pair_telegram_user(token: str) -> tuple[int, int]:
@@ -1319,14 +1724,44 @@ def _chat(session: ChatSession, store: MemoryStore) -> int:
             print(f"notice> {turn.notice}")
 
 
+def _session_model_name(session: ChatSession, store: MemoryStore) -> str | None:
+    model = getattr(session, "model", None)
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    state_model: str | None = None
+    with suppress(Exception):
+        state_model = store.load_app_state().default_model
+    if model is not None:
+        system = getattr(model, "system", None)
+        name = getattr(model, "model_name", None)
+        if system not in {"function", "test"} and not (
+            isinstance(name, str) and name.startswith("function:")
+        ):
+            if (
+                isinstance(state_model, str)
+                and state_model.startswith(LOCAL_PREFIX)
+                and (not isinstance(name, str) or state_model == f"{LOCAL_PREFIX}{name}")
+            ):
+                return state_model
+            if isinstance(name, str) and ":" in name:
+                return name
+            if isinstance(system, str) and system and isinstance(name, str) and name:
+                return f"{system}:{name}"
+    if isinstance(state_model, str) and state_model.strip():
+        return state_model.strip()
+    return None
+
+
 def _report_failure(error: Exception, session: ChatSession, store: MemoryStore) -> str:
     """Record a failed turn's kind for `filo doctor` and return the notice to show."""
-    failure = classify(error)
+    locale = getattr(session, "locale", "en-US") or "en-US"
+    model_name = _session_model_name(session, store)
+    failure = classify(error, model=model_name, locale=locale)
     # Ephemeral mode writes nothing about the conversation to disk.
-    if session.memory_mode is not MemoryMode.EPHEMERAL:
+    if getattr(session, "memory_mode", None) is not MemoryMode.EPHEMERAL:
         with suppress(Exception):  # A busy store must not hide the notice.
             store.record_failure(failure.kind.value, failure.error_class)
-    return failure.notice()
+    return failure.notice(locale=locale)
 
 
 def _chat_tui(session: ChatSession, store: MemoryStore) -> int:
@@ -1379,6 +1814,13 @@ def _ensure_chat_consent(store: MemoryStore, locale: str = "en-US") -> bool:
     return True
 
 
+class _StoreView(TelegramChannel):
+    """Minimal adapter binding only ``store`` to reuse TelegramChannel's clean formatters."""
+
+    def __init__(self, store: MemoryStore) -> None:
+        self.store = store
+
+
 def _chat_command(
     command: str,
     session: ChatSession,
@@ -1388,34 +1830,25 @@ def _chat_command(
 ) -> bool:
     parts = command.split(maxsplit=2)
     name = parts[0]
+    argument = command.partition(" ")[2].strip() or None
+    view = _StoreView(getattr(session, "memory", None) or store)
     try:
         if name == "/help":
-            output("/case /memory /sessions [id] /correct <id> <text>")
+            output("/case /memory [page] /sessions [page|id] /correct <id> <text>")
             output(
-                "/interventions /forget <id> /recap [weeks] /wellbeing /retry /crisis /end /quit"
+                "/interventions [page] /forget <id> /recap [weeks] /wellbeing "
+                "/retry /crisis /end /quit"
             )
         elif name == "/crisis":
             output(crisis_resources(session.locale))
         elif name == "/case":
-            output(store.load_formulation().model_dump_json(indent=2))
+            output(view._case())
         elif name == "/memory":
-            output(
-                _json(
-                    [
-                        item.model_dump(mode="json")
-                        for item in store.list_claims(include_inactive=True)
-                    ]
-                )
-            )
+            output(view._memory(argument))
         elif name == "/sessions":
-            sessions = store.list_sessions()
-            if len(parts) == 1:
-                output(_json([item.model_dump() for item in sessions]))
-            else:
-                found = next((item for item in sessions if item.id == parts[1]), None)
-                output("Session not found." if found is None else found.model_dump_json(indent=2))
+            output(view._sessions(argument))
         elif name == "/interventions":
-            output(_json([item.model_dump(mode="json") for item in store.list_interventions()]))
+            output(view._interventions(argument))
         elif name == "/correct" and len(parts) == 3:
             output(
                 store.correct_claim(
