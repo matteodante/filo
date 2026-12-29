@@ -199,7 +199,8 @@ User -> CLI / Telegram -> Git-versioned protocol + skill catalog -> One Pydantic
   `What shifted` (`meaningful_changes`).
 - **Hybrid retrieval & bounds:** Fuses in-process Okapi BM25 (`k1=1.5`, `b=0.75`, EN/IT stopwords,
   `len >= 2`, CJK/Thai bigrams) and local `Qwen/Qwen3-Embedding-0.6B` embeddings (pinned revision,
-  fail-closed when missing) via RRF (`k=60`) + mild recency tie-break. Compound BM25 gate requires
+  fail-closed when missing, using Qwen3's built-in `encode_query` instruction; custom query prompts
+  degraded precision 2–6x in Dec 2026 testing) via RRF (`k=60`) + mild recency tie-break. Compound BM25 gate requires
   `>= 2` matched terms above floor or a rare high-IDF entity. Semantic floors: `0.40` (claims/
   sessions/preferences/interventions), `0.35` (rounds). Claim matches lift cited rounds. Short
   follow-ups prepend <= 2 prior user messages; self-contained shifts query alone. Round BM25 uses an
@@ -217,11 +218,11 @@ User -> CLI / Telegram -> Git-versioned protocol + skill catalog -> One Pydantic
   `is_owner_only` checks in `filo doctor`. Connections set `PRAGMA foreign_keys = ON` and
   `PRAGMA secure_delete = ON`; destructive ops run best-effort post-commit `VACUUM` (`PRAGMA
   temp_store = MEMORY`) and re-apply permissions. Modes: `standard`, `transcript-only`, `ephemeral`
-  (Telegram keeps only update offset). `RetentionPolicy` defaults to `None` (no worker). Directories
-  holding Therapist `thera.db` are refused untouched; Filo stores migrate forward atomically in one
-  exclusive transaction (`MIGRATIONS[1]`: `filo-1` Fernet -> `filo-2` `AES-256-GCM`, preserving
-  `memory.key`), checked by `integrity_check` and `foreign_key_check`; SQLite `user_version` stops
-  older processes; unknown/newer versions fail closed.
+  (Telegram keeps only update offset). `RetentionPolicy` defaults to `None` (no worker). Filo
+  stores migrate forward atomically in one exclusive transaction (`MIGRATIONS[1]`: `filo-1` Fernet
+  -> `filo-2` `AES-256-GCM`, preserving `memory.key`), checked by `integrity_check` and
+  `foreign_key_check`; SQLite `user_version` stops older processes; unknown/newer versions fail
+  closed.
 
 ## CLI, installers, providers, and Telegram
 

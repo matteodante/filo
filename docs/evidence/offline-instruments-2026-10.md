@@ -217,3 +217,14 @@ Adopted by the coordinator on 2026-10-17: archived rounds now use their own 0.35
 Closed in December 2026: the 1-word claim lexical-match flooding gap was replaced by in-process
 Okapi BM25 + dense RRF (`k=60`) with a compound acceptance gate requiring at least two matched
 content terms above a calibrated BM25 floor or a single rare high-IDF entity.
+
+Query-prompt check on 2026-12-29 (Apple M4, `Qwen/Qwen3-Embedding-0.6B@97b0c614...` on
+`retrieval_benchmark.yaml` + `multilingual_semantic_memory.yaml`): PydanticAI's
+`SentenceTransformerEmbeddingModel.embed()` already routes `input_type="query"` through
+`SentenceTransformer.encode_query()`, applying Qwen3's built-in query instruction (`Instruct:
+Given a web search query...`). Overriding that built-in prompt with four custom conversational
+instructions lowered MRR (`0.859` -> `0.848–0.855`), top-1 round hits (`25/32` -> `24/32`), and
+multilingual cosine separation (`0.2124` -> `0.1858–0.2056`) while inflating false-positive hits
+2x–6x (`rWrong` `87` -> `172–177`, `sWrong` `21` -> `64–71`, `cWrong` `5` -> `21–30`) against the
+calibrated `0.40`/`0.35` floors. Filo therefore keeps Qwen3's built-in `encode_query` prompt
+unchanged.
