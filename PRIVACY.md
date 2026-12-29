@@ -15,23 +15,41 @@ use does not send conversations, memory, or credentials to the repository mainta
 
 ## Local storage
 
-By default `~/.filo/filo.db` holds encrypted payloads for configuration, transcripts,
+By default `~/.filo/filo.db` holds encrypted payloads for configuration, credentials, transcripts,
 successful model history, sessions, claims and evidence, case formulation, process preferences,
-interventions and unwanted effects, support choices, optional WHO-5 wellbeing checks, and the
-derived semantic index. Wellbeing checks are recorded only when you send them, are exported and
-deleted with the rest of your data, follow the raw-message retention limit, and are not kept in
-transcript-only mode. Scores are never sent to the model provider: the recap the model can request
-leaves them out. A check recorded through Telegram passes through Telegram like any message.
-`~/.filo/memory.key` holds the Fernet key. Directory and key permissions are restricted where
-the operating system supports them.
+interventions and unwanted effects, support choices, optional WHO-5 wellbeing checks, encrypted
+forgotten-topic tombstones, and the derived semantic index. Wellbeing checks are recorded only when
+you send them, are exported and deleted with the rest of your data, follow the raw-message
+retention limit, and are not kept in transcript-only mode. Scores are never sent to the model
+provider: the recap the model can request leaves them out. A check recorded through Telegram passes
+through Telegram like any message.
+
+In the `filo-2` store format, encrypted payloads use `AES-256-GCM` authenticated encryption
+(`cryptography>=51.0.1`) with fresh random 96-bit nonces and two domain-separated 32-byte subkeys
+derived from `~/.filo/memory.key` via `HKDF-SHA256` (one for AEAD encryption and one for keyed
+HMAC-SHA256 content hashes in the semantic index). Every encrypted payload is bound via Associated
+Authenticated Data (AAD) to its table, primary key, and—for `messages`—message role, preventing
+silent ciphertext relocation across rows, tables, or roles.
+
+Owner-only filesystem permissions are applied across operating systems: POSIX `0o700` on
+directories and `0o600` on files, and native Windows protected NTFS owner-only DACLs (inheritance
+disabled, Full Access only to Owner Rights and LocalSystem, with a safe fallback on non-NTFS
+volumes). These restrictions cover `~/.filo` (or `--data-dir`), `memory.key`, `filo.db`,
+`filo export --output`, process lock files, and background service launcher scripts (including
+Windows `filo-telegram-launcher.cmd`; Linux `systemd` user units also run with `UMask=0077`).
+
+Provider API keys (OpenAI, Anthropic, Google, OpenRouter, DeepSeek), ChatGPT Codex OAuth tokens,
+and Telegram bot tokens are stored encrypted in `filo.db`. Decrypted API keys are passed directly
+to provider constructors in memory—they are never exported to `os.environ`, never written to
+plaintext background service definitions, and never included in `filo export`.
 
 The pinned multilingual embedding model is downloaded from Hugging Face and performs document and
-query inference locally. Vectors are encrypted and never establish truth, evidence, origin, fit, or
-lifecycle.
+query inference locally. Vectors are stored packed as encrypted `float16` unit vectors and never
+establish truth, evidence, origin, fit, or lifecycle.
 
-Fernet protects a copied database without its key. It does not protect against a compromised user
-account or operating system, malware, screen capture, terminal history, or a backup containing both
-database and key.
+Local AEAD encryption protects a copied database without `memory.key` and detects payload tampering
+or row/table swapping. It does not protect against a compromised user account or operating system,
+malware, screen capture, terminal history, or a backup containing both database and key.
 
 ## Memory modes
 
@@ -56,15 +74,30 @@ Changing mode does not retroactively delete data.
 | Experimental personal Codex OAuth | The same model input through the user's ChatGPT Codex account under that product's terms |
 | Telegram | Incoming messages, replies, visible tool events/notices, and local records explicitly viewed in Telegram; model input also reaches the chosen provider |
 
+To reduce latency and repeated input-token cost, Filo enables prompt caching where supported:
+
+- On ChatGPT Codex (`codex:`), Filo passes the session ID as `conversation_id` so the backend gets
+  session KV-cache routing affinity (`session-id`, `thread-id`, `prompt_cache_key`) across turns of
+  the session.
+- On remote providers that support prompt prefix caching (including Anthropic, OpenAI, and
+  OpenRouter), Filo uses PydanticAI's `Caching()` capability and in-flight `CachePoint` markers on
+  the stable instructions, tool schema, and session-history prefix (`CachePoint` markers are never
+  persisted to SQLite).
+
+Short-lived provider-side prefix caches live on the provider's infrastructure under that provider's
+terms. They do not weaken zero-training warnings, do not make remote inference zero-retention, and
+do not alter local-deletion boundaries: deleting or forgetting content locally cannot purge
+provider-side caches or logs.
+
 Ordinary OpenAI Responses requests set `store=false`, but provider abuse-monitoring or other
 retention may still apply. Telegram bot chats are cloud chats and are not end-to-end encrypted.
 Every external provider controls its own retention, training, abuse-monitoring, subprocessors,
 transfer, and deletion rules.
 
-No provider receives the local encryption key, local semantic vectors, stored credentials, internal
-protocol instructions as an exposed view, or provider thinking. A dynamically loaded skill is part
-of model input for that turn. Provider thinking and repeated instructions are removed before model
-history is persisted.
+No provider receives the local encryption key, local semantic vectors, stored credentials, WHO-5
+wellbeing scores, internal protocol instructions as an exposed view, or provider thinking. A
+dynamically loaded skill is part of model input for that turn. Provider thinking and repeated
+instructions are removed before model history is persisted.
 
 ## Retention, export, and deletion
 
@@ -73,14 +106,34 @@ hypotheses. `filo retention set`, `dry-run`, and `apply` configure or execute lo
 policy is also applied at conversation startup and before retrieval when configured. There is no
 background worker.
 
+Every SQLite connection enables `PRAGMA secure_delete = ON` so deleted B-tree content is
+overwritten with zeros inside SQLite pages. After destructive operations—`filo delete-data`,
+`filo delete-session <id>`, `filo delete-before <date>`, wellbeing check deletion, secret removal
+(such as `filo auth logout`), and `filo retention apply` when rows are removed—Filo also runs a
+post-commit `VACUUM` to rebuild `filo.db` without freed pages and re-applies owner-only
+permissions. While `secure_delete` and `VACUUM` clear SQLite freeblocks and freelist pages, they
+cannot guarantee physical erasure across SSD wear-leveling, copy-on-write filesystems, OS swap
+files, or external backups and snapshots.
+
 `filo delete-session <id>`, `filo delete-before <date>`, claim forgetting, corrections, retention,
 and `filo delete-data` propagate to derived semantic entries, formulation links, summaries,
-excerpts, intervention content, and pending IDs where applicable. Asking in the conversation to
-forget something you said, in any memory mode, stops it returning through claims, support choices,
-conversational preferences, past conversation rounds, and session summaries, even if it never
-became a claim; correcting a detail in the conversation retires the earlier wording the same way.
-The archive keeps those messages until local deletion. `filo export` returns decrypted JSON; a file
-export is plaintext and must be protected.
+excerpts, intervention content, and pending IDs where applicable.
+
+Asking in the conversation to forget something you said—via `forget_content`, available in every
+memory mode—accepts an exact current-message request quote (polarity-checked so refusals are
+rejected) alongside up to five exact earlier user quotes, specific retrieved `round_ids`, and/or
+concrete `topic_terms`. Matched rounds are suppressed from retrieval, claims built on them are
+archived, matching support choices and process preferences are deleted, summaries of closed
+sessions carrying them are cleared, and reflections are withheld on still-open sessions holding
+them. For forget requests (as opposed to concrete-detail corrections, where the correcting round
+stays retrievable), Filo also stores encrypted `forgotten_topics` terms and `float16` anchor
+embeddings locally so sibling or synonym rounds stay suppressed during retrieval; `filo delete-data`
+clears that state along with the rest of the store. The underlying archived messages remain in
+`filo.db` until local deletion.
+
+`filo export` returns decrypted JSON (excluding stored credentials and secrets). Writing to a file
+with `filo export --output <path>` uses an atomic write with owner-only permissions (POSIX `0o600`
+or Windows NTFS owner-only DACL), but the resulting file is plaintext and must be protected.
 
 Telegram replies, tool traces, and change summaries that Telegram has not yet accepted are kept
 encrypted in a local queue table until delivery, and appear in `filo export` while pending. Every
@@ -96,9 +149,10 @@ the chat separately. Provider deletion must be handled under that provider's con
 
 Filo never reads, migrates, or modifies a data directory of Therapist, its earlier name; a directory
 that still holds `thera.db` is refused. A newer Filo upgrades an older Filo store in place in one
-transaction, which is rolled back and leaves the store unchanged if it fails its checks or is
-interrupted. No plaintext backup is created. A store written by a newer or unknown version is
-rejected without modification.
+transaction—including atomic migration from `filo-1` (Fernet) to `filo-2` (`AES-256-GCM` +
+`HKDF-SHA256` + AAD), preserving the existing `memory.key` file—which is rolled back and leaves the
+store unchanged if it fails its integrity or foreign-key checks or is interrupted. No plaintext
+backup is created. A store written by a newer or unknown version is rejected without modification.
 
 ## Reporting
 

@@ -29,3 +29,64 @@ do not disclose an unpatched vulnerability publicly before coordinated disclosur
 Model quality, general feature requests, and non-reproducible clinical claims are not security
 vulnerabilities. Report reproducible behavioral or safety failures through the dedicated issue form
 using synthetic data only.
+
+## Local storage and cryptographic controls
+
+- **Authenticated encryption (`filo-2`):** Local SQLite payloads use `AES-256-GCM`
+  (`cryptography>=51.0.1`) with random 96-bit nonces and two domain-separated 32-byte subkeys
+  derived from `memory.key` via `HKDF-SHA256` (`filo:aead:v2` for payload encryption and
+  `filo:hmac:v2` for `semantic_index` content hashes). Each ciphertext binds canonical Associated
+  Authenticated Data (AAD) covering its table, primary key, and (for `messages`) role, rejecting
+  tampering and cross-row or cross-table ciphertext swaps. Older `filo-1` Fernet stores upgrade
+  atomically in place within a single verified transaction preserving `memory.key`.
+- **Owner-only permissions and atomic writes (`src/filo/_fs.py`):** Sensitive files and directories
+  (`~/.filo`, `memory.key`, `filo.db`, `filo export --output`, lock files, and background service
+  files including the Windows launcher script) are restricted to the local owner via POSIX
+  `0o700`/`0o600` modes and native Windows protected NTFS DACLs (`D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)`,
+  falling back safely on non-NTFS volumes). Writes use restricted temporary files with `fsync` and
+  atomic `os.replace`, and key creation resolves concurrent races without truncating an existing
+  key. Linux `systemd` user units additionally enforce `UMask=0077`.
+- **Forensic deletion hygiene:** Every SQLite connection enables `PRAGMA secure_delete = ON`, and
+  destructive operations (`delete-data`, `delete-session`, `delete-before`, wellbeing check
+  deletion, secret removal, and `retention apply` when rows are removed) trigger a post-commit
+  `VACUUM` followed by re-applying owner-only permissions on `filo.db`. This clears SQLite
+  freeblocks and freelist pages, subject to OS, filesystem copy-on-write, and SSD wear-leveling
+  limits.
+
+## Agentic security controls (OWASP Agentic Top 10)
+
+The codebase enforces targeted mitigations against key risks in the OWASP Top 10 for Agentic
+Applications (2025/2026):
+
+- **ASI02 (Tool Misuse and Exploitation):** `FILO_LOCAL_BASE_URL` and `OLLAMA_BASE_URL` are
+  restricted to `http://` and `https://` schemes (rejecting `file://` and other URI schemes), and
+  Filo warns on stderr if `FILO_LOCAL_API_KEY` is configured against a non-loopback cleartext
+  `http://` endpoint. Protocol packs enforce path-traversal checks and SHA-256 hash verification,
+  tool calls are capped per turn (max 20 model requests and 24 tool calls), and memory write and
+  forgetting tools enforce exact-quote and polarity gates before committing.
+- **ASI03 (Identity and Privilege Abuse):** Stored provider API keys are encrypted locally and
+  passed directly to provider constructors rather than exported to `os.environ` (keeping them out
+  of child-process environments). Background service installers (`src/filo/telegram_service.py`)
+  reject secret-like environment variable names so credentials are never written to plaintext
+  service definitions. Turn failure classification (`src/filo/failures.py`) is provider-aware and
+  never echoes raw provider error bodies; OAuth (`src/filo/auth.py`) and Telegram
+  (`src/filo/telegram.py`) use pooled `httpx2.Client` transports that redact bot tokens and URLs
+  and discard raw response bodies from exceptions.
+- **ASI09 / ASI10 (Human-Agent Trust Exploitation and Rogue Agents):** Static protocol instructions
+  are isolated from longitudinal memory, which is serialized in a separately labelled quoted-data
+  JSON envelope; tool actions are surfaced visibly to the user; and users can abort an in-flight
+  turn mid-generation via `Escape` / `CancellationToken` in the terminal UI (rolling back with zero
+  partial database writes) and via Telegram Bot API `can_stop` / `stopped_message_generation`
+  handling.
+
+## Supply-chain hardening
+
+- **Verified installer bootstrap:** `install.sh` and `install.ps1` pin `uv 0.14.0` and verify the
+  SHA-256 of the upstream checksum manifest, platform archive, and license file before executing
+  `uv`, then install Filo against constraints exported from `uv.lock`.
+- **Automated dependency auditing:** CI and release-candidate workflows run `uv audit --locked`
+  against locked dependencies, and pull requests run GitHub dependency review.
+- **Pinned workflows and provenance:** All GitHub Actions across `.github/workflows/` are pinned to
+  immutable commit SHAs. The repository runs OpenSSF Scorecard, and the manual release-candidate
+  workflow emits a CycloneDX 1.5 runtime SBOM, `SHA256SUMS`, and GitHub build provenance and SBOM
+  attestations.

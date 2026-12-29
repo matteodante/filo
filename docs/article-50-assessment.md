@@ -7,12 +7,14 @@ non-commercial operation describe the original alpha assessment, not an AGPL res
 not establish clearance for commercial licensing activity or delivery. Reassess the affected
 assumptions before undertaking that activity; this update is not a new regulatory conclusion.
 
-**Status:** maintainer assessment recorded; monitor the applicable marking deadline
-**Date:** 2026-07-24
+**Status:** post-deadline maintainer assessment recorded; reopen before hosted or commercial
+distribution
+**Date:** 2026-12-29 (initially assessed 2026-07-24)
 **Scope:** free, non-commercial, adult-only public alpha published by Matteo Dante
 
-This record applies the European Commission's final Article 50 guidance to the actual alpha. It is
-not legal advice or a compliance determination.
+This record applies the European Commission's final Article 50 guidance and the finalized 2026
+Code of Practice on Transparency of AI-Generated Content to the actual alpha after the 2026
+application deadlines passed. It is not legal advice or a compliance determination.
 
 ## Facts that are already clear
 
@@ -28,13 +30,15 @@ The current product already tells a user clearly, before conversation, that:
 - output can be wrong;
 - the selected remote provider and Telegram receive required content.
 
-This disclosure appears in the README, guided setup, terminal consent, Telegram consent and status
-surfaces. It should remain clear, distinguishable, accessible, and present from the start of the
-first interaction.
+This disclosure appears in the README, guided setup, terminal consent, Telegram consent, `/status`,
+and `/privacy` surfaces, and Filo maintains an explicit non-human AI identity throughout
+conversation. During long sessions, the runtime also triggers a natural periodic in-session AI
+reminder every 20 turns or after each 3-hour mark since the session started, rather than a banner
+or engagement check-in.
 
-The revised notices also disclose the current memory mode, local retention, local embeddings,
-dynamic skill/model input, plaintext exports, and the limits of local deletion. These additions
-increase factual transparency; they are not a compliance determination.
+The notices also disclose the current memory mode, local retention, local embeddings, dynamic
+skill/model input, prompt caching, plaintext exports, and the limits of local deletion. These
+details increase factual transparency; they are not a compliance determination.
 
 ## Role and obligation assessment
 
@@ -47,34 +51,51 @@ Article 2(12) does not create a general Article 50 safe harbor for free and open
 exclusion expressly does not cover systems that fall under Article 50. Free distribution and an
 open-source license therefore do not, by themselves, close this assessment.
 
-If Filo is a provider:
+Both official Article 50 deadlines have now passed:
 
-- Article 50(1) interaction disclosure applies unless the AI nature is obvious; relying on that
-  exception is unnecessary because explicit disclosure already exists.
-- Article 50(2) may require generative text output to carry effective, reliable, robust,
-  interoperable, machine-readable marks. Conversational replies are not source code, and no such
-  marking is implemented today.
+- **2026-08-02:** Article 50 transparency obligations became generally applicable across the EU.
+- **2026-12-02:** the limited Article 50(2) transition grace period for generative AI systems
+  placed on the market before 2026-08-02 expired.
 
-The Commission's final guidance says Article 50 applies from 2 August 2026. Systems placed on the
-market before then receive a limited grace period only for Article 50(2) marking, until
-2 December 2026. Publication before the application date is recorded as a transition fact, not a
-general compliance conclusion.
+This alpha therefore no longer relies on pre-deadline transition status. Under the finalized 2026
+European Commission Code of Practice on Transparency of AI-Generated Content, if Filo is treated as
+a provider:
+
+- **Article 50(1) human-interaction disclosure** is met without relying on the "obvious" exception
+  through pre-interaction consent prompts in CLI and Telegram, transparent AI identity across
+  setup and bot descriptions, `/status` and `/privacy` views, and natural periodic in-session AI
+  reminders (every 20 turns or 3 hours).
+- **Article 50(2) machine-readable marking and statistical text watermarking** under the finalized
+  Code of Practice applies primarily to upstream generative model providers operating at generation
+  time and includes short-text exemptions (free-form text under roughly 200 tokens, where
+  statistical text watermarking is unreliable) alongside exclusions for source code and
+  machine-to-machine outputs. Filo is a self-hosted client wrapper that does not train, host, or
+  serve generative model weights; it passes replies from the user's chosen upstream or local model
+  without stripping provider-embedded statistical watermarks, and does not invent custom downstream
+  text markers.
+
+Whether a self-hosted open-source client wrapper could still face residual downstream Article 50(2)
+marking duties for longer replies when paired with unwatermarked remote or local models is not
+treated as a settled exemption. This assessment records the current technical alignment without
+claiming formal legal compliance.
 
 ## Release decision
 
-The current alpha already implements the clear Article 50(1) interaction disclosure and does not
-rely on the “obvious” exception. For a source alpha released before the obligations apply, the
-unresolved Article 50(2) marking method is tracked against the official transition dates rather than
-treated as a reason to withhold the repository or prerelease.
+As of 2026-12-29, the narrow, free, single-adult-user self-hosted source alpha continues on these
+terms:
 
-Before a release on or after the applicable deadline, recheck whether Filo is the relevant
-provider, whether a transition rule applies to that exact version, and which interoperable marking
-method is then required. Implement it where required or stop that release. Record the source, date,
-scope, rationale, and next review date.
+- keep explicit Article 50(1) disclosures and periodic 20-turn / 3-hour AI reminders intact across
+  CLI and Telegram;
+- preserve upstream model output rather than inventing an ad hoc, non-interoperable downstream text
+  marker and calling it compliant;
+- do not publish AI-generated text on matters of public interest under Article 50(4).
 
-Any technical implementation must follow the Commission's final guidance and current Code of
-Practice, including output-format interoperability and accessibility. Do not invent a custom marker
-and call it compliant.
+Reopen this assessment and obtain specialist legal review before any hosted or SaaS operation,
+commercial licensing or paid distribution, organizational or clinical deployment, minor-facing
+scope, maintainer-operated inference, or public-interest publishing feature. Reopen it as well if
+the Commission adopts implementing acts, harmonized technical standards, or enforcement guidance
+assigning downstream text-marking duties to self-hosted client wrappers. Record the source, date,
+scope, rationale, and next review trigger on any change.
 
 ## Primary sources
 
