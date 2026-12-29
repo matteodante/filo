@@ -2,11 +2,15 @@
 
 import os
 import sqlite3
+import subprocess
+import sys
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
 
+from filo._fs import atomic_write_bytes, atomic_write_text, restrict_owner_only
 from filo.memory import (
     AppState,
     CaseFormulation,
@@ -857,7 +861,7 @@ def test_export_contains_epistemic_and_governance_state(tmp_path) -> None:
     store = MemoryStore(tmp_path)
     _report(store, "I like concise questions")
     exported = store.export()
-    assert exported["schema_version"] == "filo-1"
+    assert exported["schema_version"] == "filo-2"
     assert exported["claims"][0]["origin"] == "user_statement"
     assert "semantic_index" not in exported
 
@@ -993,3 +997,72 @@ def test_interrupted_initialization_leaves_an_empty_reusable_database(
     with sqlite3.connect(tmp_path / "filo.db") as database:
         assert database.execute("SELECT name FROM sqlite_master").fetchall() == []
     assert MemoryStore(tmp_path).load_app_state() is not None
+
+
+def test_atomic_write_and_owner_only_permissions(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "export.json"
+    atomic_write_text(target, '{"ok": true}')
+    assert target.read_text(encoding="utf-8") == '{"ok": true}'
+
+    atomic_write_bytes(target, b"updated-bytes")
+    assert target.read_bytes() == b"updated-bytes"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    # Failure mid-replace cleans up the temporary file and leaves the original intact.
+    def boom(*_: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        atomic_write_text(target, "corrupt")
+    monkeypatch.undo()
+    assert target.read_bytes() == b"updated-bytes"
+    assert not list(tmp_path.glob(".*.tmp"))
+
+    store = MemoryStore(tmp_path / "data")
+    restrict_owner_only(store.directory, is_dir=True)
+    if sys.platform != "win32":
+        assert (store.directory.stat().st_mode & 0o777) == 0o700
+        assert ((store.directory / "memory.key").stat().st_mode & 0o777) == 0o600
+        assert (store.database_path.stat().st_mode & 0o777) == 0o600
+        assert (target.stat().st_mode & 0o777) == 0o600
+    else:
+        for path in (store.directory, store.directory / "memory.key", store.database_path, target):
+            out = subprocess.run(
+                ["icacls", str(path)], check=True, capture_output=True, text=True
+            ).stdout
+            acl_body = out.replace(str(path), "")
+            assert "SYSTEM" in acl_body
+            assert "Everyone" not in acl_body
+            assert "Users" not in acl_body
+
+
+def test_concurrent_key_creation_is_race_free(tmp_path) -> None:
+    data_dir = tmp_path / "race"
+    barrier = threading.Barrier(8)
+    errors: list[Exception] = []
+    keys: list[bytes] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        try:
+            barrier.wait(timeout=5)
+            store = MemoryStore(data_dir)
+            key = (data_dir / "memory.key").read_bytes()
+            with lock:
+                keys.append(key)
+            assert store.load_app_state() is not None
+        except Exception as error:
+            with lock:
+                errors.append(error)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert errors == []
+    assert len(keys) == 8
+    assert len(set(keys)) == 1
+    assert len(keys[0]) == 44

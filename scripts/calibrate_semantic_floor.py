@@ -12,11 +12,13 @@ conversation is used. Requires the model from `filo setup`; nothing is sent over
 
 from __future__ import annotations
 
+import argparse
+
 import numpy as np
 from huggingface_hub import snapshot_download
 from pydantic_ai import Embedder
 
-from filo.cli import DEFAULT_EMBEDDING_REPO, DEFAULT_EMBEDDING_REVISION
+from filo.cli import DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_REPO, DEFAULT_EMBEDDING_REVISION
 
 TOPICS = {
     "work_calls": (
@@ -91,11 +93,33 @@ def _unit(rows: object) -> np.ndarray:
     return array / np.linalg.norm(array, axis=-1, keepdims=True)
 
 
+def _resolve_embedder(model_name: str) -> tuple[str, Embedder]:
+    if model_name in {DEFAULT_EMBEDDING_REPO, DEFAULT_EMBEDDING_MODEL}:
+        path = snapshot_download(
+            DEFAULT_EMBEDDING_REPO, revision=DEFAULT_EMBEDDING_REVISION, local_files_only=True
+        )
+        return DEFAULT_EMBEDDING_MODEL, Embedder(f"sentence-transformers:{path}")
+    if model_name.startswith("ollama:"):
+        return model_name, Embedder(model_name)
+    repo = model_name.removeprefix("sentence-transformers:")
+    if "@" in repo:
+        repo_id, revision = repo.split("@", 1)
+        path = snapshot_download(repo_id, revision=revision, local_files_only=True)
+    else:
+        path = snapshot_download(repo, local_files_only=True)
+    return model_name, Embedder(f"sentence-transformers:{path}")
+
+
 def main() -> None:
-    path = snapshot_download(
-        DEFAULT_EMBEDDING_REPO, revision=DEFAULT_EMBEDDING_REVISION, local_files_only=True
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--embedding-model",
+        default=DEFAULT_EMBEDDING_REPO,
+        help=f"Local embedding model repo or spec (default: {DEFAULT_EMBEDDING_REPO})",
     )
-    embedder = Embedder(f"sentence-transformers:{path}")
+    args = parser.parse_args()
+    label, embedder = _resolve_embedder(args.embedding_model)
+    print(f"embedding model: {label}")
     items = [(topic, text) for topic, (_, texts) in TOPICS.items() for text in texts]
     vectors = _unit(embedder.embed_documents_sync([text for _, text in items]).embeddings)
     related: list[float] = []

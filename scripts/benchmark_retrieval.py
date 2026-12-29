@@ -18,14 +18,17 @@ case. All data is invented. Requires the model from `filo setup`; nothing is sen
 
 from __future__ import annotations
 
+import argparse
 import itertools
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 import yaml
+from huggingface_hub import snapshot_download
+from pydantic_ai import Embedder
 
-from filo.cli import DEFAULT_EMBEDDING_MODEL, _default_embedder
+from filo.cli import DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_REPO, _default_embedder
 from filo.memory import MIN_SEMANTIC_RELEVANCE, MemoryKind, MemoryStore, UserReport
 
 CASES = Path(__file__).resolve().parents[1] / "tests" / "cases"
@@ -33,10 +36,29 @@ START = datetime(2025, 10, 1, 18, tzinfo=UTC)
 FLOORS = (0.30, 0.35, 0.40, 0.45, 0.50)
 
 
-def _store(embedder: object) -> MemoryStore:
+def _resolve_embedder(model_name: str) -> tuple[str, Embedder]:
+    if model_name in {DEFAULT_EMBEDDING_REPO, DEFAULT_EMBEDDING_MODEL}:
+        return DEFAULT_EMBEDDING_MODEL, _default_embedder(local_files_only=True)
+    if model_name.startswith("ollama:"):
+        return model_name, Embedder(model_name)
+    repo = model_name.removeprefix("sentence-transformers:")
+    if "@" in repo:
+        repo_id, revision = repo.split("@", 1)
+        path = snapshot_download(repo_id, revision=revision, local_files_only=True)
+    else:
+        path = snapshot_download(repo, local_files_only=True)
+    label = (
+        model_name
+        if model_name.startswith("sentence-transformers:")
+        else f"sentence-transformers:{model_name}"
+    )
+    return label, Embedder(f"sentence-transformers:{path}")
+
+
+def _store(embedder: object, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> MemoryStore:
     return MemoryStore(
         ephemeral=True,
-        embedding_model=DEFAULT_EMBEDDING_MODEL,
+        embedding_model=embedding_model,
         embedder=embedder,  # type: ignore[arg-type]
     )
 
@@ -124,8 +146,8 @@ def _report(title: str, rows: dict[str, list[dict[str, float]]]) -> None:
         print(f"  {entity:8} n={len(values):3}  {cells}")
 
 
-def benchmark(embedder: object, data: dict) -> None:
-    store = _store(embedder)
+def benchmark(embedder: object, data: dict, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> None:
+    store = _store(embedder, embedding_model)
     labels = build(store, data)
     now = START + timedelta(days=400)
     # Retrieval embeds at most 64 new rounds per call, so index everything before measuring.
@@ -179,12 +201,12 @@ def benchmark(embedder: object, data: dict) -> None:
             )
 
 
-def multilingual(embedder: object) -> None:
+def multilingual(embedder: object, embedding_model: str = DEFAULT_EMBEDDING_MODEL) -> None:
     cases = yaml.safe_load((CASES / "multilingual_semantic_memory.yaml").read_text())["cases"]
     first = 0
     above_floor = 0
     for case in cases:
-        store = _store(embedder)
+        store = _store(embedder, embedding_model)
         inputs = case["inputs"]
         _session(
             store,
@@ -210,10 +232,18 @@ def multilingual(embedder: object) -> None:
 
 
 def main() -> None:
-    embedder = _default_embedder(local_files_only=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--embedding-model",
+        default=DEFAULT_EMBEDDING_REPO,
+        help=f"Local embedding model repo or spec (default: {DEFAULT_EMBEDDING_REPO})",
+    )
+    args = parser.parse_args()
+    embedding_model, embedder = _resolve_embedder(args.embedding_model)
+    print(f"Embedding model: {embedding_model}")
     data = yaml.safe_load((CASES / "retrieval_benchmark.yaml").read_text())
-    benchmark(embedder, data)
-    multilingual(embedder)
+    benchmark(embedder, data, embedding_model)
+    multilingual(embedder, embedding_model)
 
 
 if __name__ == "__main__":

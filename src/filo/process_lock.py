@@ -10,6 +10,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+from filo._fs import restrict_owner_only
+
 
 class LockHeld(RuntimeError):
     """Another process holds the lock and the caller chose not to wait."""
@@ -20,6 +22,7 @@ def exclusive_lock(path: Path, *, wait: bool = True) -> Generator[None]:
     """Hold an exclusive lock on ``path``, released when the process exits even if it crashes."""
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
+        restrict_owner_only(path)
         if sys.platform == "win32":
             import msvcrt
 

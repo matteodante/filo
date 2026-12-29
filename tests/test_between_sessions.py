@@ -26,7 +26,14 @@ from filo.memory import (
 )
 from filo.protocol import ProtocolPack
 from filo.recap import build_recap, render_recap
-from filo.wellbeing import ITEMS_EN, ITEMS_IT, parse_answers, wellbeing_command, wellbeing_offer
+from filo.wellbeing import (
+    ITEMS_EN,
+    ITEMS_IT,
+    parse_answers,
+    trend_lines,
+    wellbeing_command,
+    wellbeing_offer,
+)
 
 models.ALLOW_MODEL_REQUESTS = False
 PACK = ProtocolPack.load(Path("protocols/transdiagnostic"))
@@ -518,3 +525,124 @@ def test_delete_before_removes_older_wellbeing_checks(tmp_path: Path) -> None:
     assert store.delete_before(T0)["wellbeing_checks"] == 1
 
     assert [item.id for item in store.list_wellbeing_checks()] == [recent.id]
+
+
+def test_if_then_plan_flows_through_context_recap_and_cleanup(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session(T0)
+    mid = store.save_turn(session, "yes, I will try the two-minute call", "Great.", [], T0)
+    record = store.create_intervention(
+        skill="take-a-small-step",
+        description="Make one two-minute call",
+        state=InterventionState.AGREED,
+        linked_claim_ids=[],
+        evidence_message_id=mid,
+        consent_quote="yes, I will try",
+        evidence_text="yes, I will try the two-minute call",
+        planned_for="Monday morning",
+        if_then_plan="If I hesitate at 9am, I will send a quick text first",
+        now=T0,
+    )
+    updated = store.update_intervention(
+        record.id,
+        state=InterventionState.AGREED,
+        evidence_message_id=mid,
+        consent_quote="yes",
+        evidence_text="yes, Tuesday instead",
+        if_then_plan="If I freeze before dialing, I will take three breaths and dial",
+        now=T0 + timedelta(hours=1),
+    )
+    assert updated.if_then_plan == "If I freeze before dialing, I will take three breaths and dial"
+
+    context = store.retrieve_case_context("dialing", follow_up_before=_later())
+    assert context.active_interventions[0].if_then_plan == updated.if_then_plan
+
+    recap = build_recap(store, 4, now=T0 + timedelta(days=2))
+    assert recap.experiments[0].if_then_plan == updated.if_then_plan
+    rendered = render_recap(recap)
+    assert "if-then plan: If I freeze before dialing" in rendered
+
+    # Deleting the backing session clears if_then_plan cleanly too.
+    store.delete_session(session.id)
+    (wiped,) = store.list_interventions()
+    assert wiped.if_then_plan is None
+
+
+def test_meaningful_changes_flow_to_context_recap_and_clear_on_forget(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    s1 = store.start_session(T0)
+    store.save_turn(s1, "I avoided the boat trip on Saturday", "What held you back?", [], T0)
+    store.close_session(
+        s1,
+        summary="Talked about avoiding the boat trip.",
+        themes=["avoidance"],
+        meaningful_changes=["Spoke up to my manager instead of going silent"],
+        now=T0 + timedelta(hours=1),
+    )
+
+    context = store.retrieve_case_context("hello", now=T0 + timedelta(days=2))
+    assert context.latest_session is not None
+    assert context.latest_session.meaningful_changes == [
+        "Spoke up to my manager instead of going silent"
+    ]
+
+    recap = build_recap(store, 4, now=T0 + timedelta(days=2))
+    assert recap.sessions[0].meaningful_changes == [
+        "Spoke up to my manager instead of going silent"
+    ]
+    rendered = render_recap(recap)
+    assert "What shifted" in rendered
+    assert "Spoke up to my manager instead of going silent" in rendered
+
+    # Forgetting content from that session clears its reflection including meaningful_changes.
+    s2 = store.start_session(T0 + timedelta(days=3))
+    req = "Please forget the boat trip"
+    req_id = store.save_turn(s2, req, "Done.", [], T0 + timedelta(days=3))
+    store.forget_content(["avoided the boat trip"], "Please forget", req_id, req)
+    after = build_recap(store, 4, now=T0 + timedelta(days=4))
+    assert all(not item.meaningful_changes for item in after.sessions)
+    assert "What shifted" not in render_recap(after)
+
+
+def test_unreviewed_prior_agreed_experiment_stays_pinned_on_turn_2_plus(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    record = _experiment(store, when=T0)
+    store.close_session(store.active_session(), end_reason=None, now=T0 + timedelta(hours=1))  # type: ignore[arg-type]
+
+    first, second = _envelopes(
+        store, ["Hi again", "The weather outside was rainy today"], T0 + timedelta(days=3)
+    )
+    assert first["follow_up_due"] == [record.id]
+    assert any(item["id"] == record.id for item in first["active_interventions"])
+    # Turn 2+: follow_up_due stays Turn-1-only, while the unreviewed prior AGREED experiment
+    # remains pinned in active_interventions even on an unrelated message.
+    assert second["follow_up_due"] == []
+    assert any(item["id"] == record.id for item in second["active_interventions"])
+
+
+def test_wellbeing_trend_lines_show_compact_item_shifts_en_and_it(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    store.record_wellbeing_check([2, 4, 2, 1, 3], now=T0)
+    store.record_wellbeing_check([2, 2, 2, 3, 3], now=T0 + timedelta(days=14))
+    checks = store.list_wellbeing_checks()
+
+    en_output = "\n".join(trend_lines(checks, "en-US"))
+    it_output = "\n".join(trend_lines(checks, "it-IT"))
+    assert "rested +2" in en_output and "calm -2" in en_output
+    assert "riposo +2" in it_output and "calma -2" in it_output
+    assert "mood" not in en_output and "umore" not in it_output  # unchanged items omitted
+    for text in (en_output, it_output):
+        lowered = text.lower()
+        for word in ("depress", "cutoff", "cut-off", "screening", "poor", "low well"):
+            assert word not in lowered
+
+    # Small shifts (<2) emit no item-shift line.
+    small_store = MemoryStore(tmp_path / "small")
+    small_store.record_wellbeing_check([2, 2, 2, 2, 2], now=T0)
+    small_store.record_wellbeing_check([3, 3, 2, 1, 2], now=T0 + timedelta(days=14))
+    assert "Item shifts" not in "\n".join(trend_lines(small_store.list_wellbeing_checks(), "en-US"))
+
+    # Strictly off-model: model recap excludes wellbeing completely.
+    assert (
+        build_recap(store, 52, include_wellbeing=False, now=T0 + timedelta(days=20)).wellbeing == []
+    )

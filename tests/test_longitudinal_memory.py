@@ -233,7 +233,7 @@ def test_bounded_result_is_valid_json_with_complete_records(tmp_path) -> None:
         _report(store, f"Phone call record {index}", start + timedelta(days=index))
     context = store.retrieve_case_context("phone call")
     assert len(context.user_reports) <= 20
-    assert len(context.relevant_excerpts) <= 5
+    assert len(context.relevant_excerpts) <= 8
     assert context.model_validate_json(context.model_dump_json()) == context
 
 

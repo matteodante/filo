@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import base64
+import errno
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import sqlite3
+import tempfile
 import threading
+import time
 import unicodedata
-from collections import OrderedDict
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -22,17 +27,29 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import numpy as np
+from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_ai import Embedder, ModelMessage, ModelMessagesTypeAdapter
+
+from filo._fs import restrict_owner_only
 
 SESSION_GAP = timedelta(hours=8)
 LOCAL_OLLAMA_EMBEDDINGS_URL = "http://localhost:11434/v1"
 # Filo stores start their own schema lineage at filo-1. Every later schema change raises the
 # generation and adds the step that brings a store from the previous one to it.
-SCHEMA_GENERATION = 1
+SCHEMA_GENERATION = 2
 SCHEMA_VERSION = f"filo-{SCHEMA_GENERATION}".encode()
 SCHEMA_MARKER = re.compile(rb"filo-([1-9][0-9]*)")
+AEAD_VERSION = b"\x02"
+AEAD_NONCE_BYTES = 12
+AEAD_TAG_BYTES = 16
+HKDF_AEAD_INFO = b"filo:aead:v2"
+HKDF_HMAC_INFO = b"filo:hmac:v2"
+ShortText = Annotated[str, Field(min_length=1, max_length=500)]
 # Ordered forward steps: MIGRATIONS[n] brings a filo-n store to filo-(n + 1). Each step receives
 # the store, so it can decrypt and re-encrypt payloads, and the connection holding the exclusive
 # migration transaction; it must not commit.
@@ -95,11 +112,27 @@ MIN_ROUND_RELEVANCE = 0.35
 # A long round shares some four-letter word with almost any query, so one shared token is not
 # evidence of relevance for rounds and sessions the way it is for a short claim.
 MIN_LEXICAL_OVERLAP = 2
+# BM25 + dense Reciprocal Rank Fusion (k=60) + MMR diversity parameters.
+RRF_K = 60
+BM25_K1 = 1.5
+BM25_B = 0.75
+BM25_MULTI_TERM_THRESHOLD = 1.8
+BM25_RARE_ENTITY_IDF = 2.0
+MMR_LAMBDA = 0.75
+DEFAULT_EXCERPT_LIMIT = 8
+BROAD_EXCERPT_LIMIT = 12
+DEFAULT_SESSION_LIMIT = 5
+BROAD_SESSION_LIMIT = 8
+MAX_EXCERPTS_PER_SESSION = 2
+QUERY_VECTOR_CACHE_SIZE = 32
 # Embedding is local but not free: a store that predates round indexing, or one restored from
 # export, would otherwise embed its whole archive inside one conversation turn. Newest rounds are
 # embedded first; older ones stay lexically retrievable until later retrievals index them.
 MAX_ROUND_EMBEDDINGS_PER_RETRIEVAL = 64
 MIN_FORGET_QUOTE_WORDS = 3
+MAX_FORGET_QUOTES = 5
+# Conservative cosine ceiling against forgotten round anchors to catch synonym/sibling leaks.
+FORGOTTEN_ANCHOR_CEILING = 0.58
 # Share of a forgotten wording's tokens that a round must repeat to count as carrying it, which
 # catches an assistant reply echoing the story in slightly different order or inflection.
 ROUND_CARRY_COVERAGE = 0.75
@@ -477,6 +510,7 @@ class InterventionRecord(StrictModel):
     evidence_message_ids: list[int] = Field(default_factory=list)
     prediction: str | None = Field(default=None, max_length=500)
     planned_for: str | None = Field(default=None, max_length=500)
+    if_then_plan: ShortText | None = None
     context: str | None = Field(default=None, max_length=500)
     outcome: str | None = Field(default=None, max_length=500)
     user_appraisal: str | None = Field(default=None, max_length=500)
@@ -592,6 +626,7 @@ class ContextSession(StrictModel):
     ended_at: str | None
     summary: str
     themes: list[str]
+    meaningful_changes: list[str] = Field(default_factory=list)
     outcomes: list[str]
     unwanted_effects: list[str]
     process_feedback: list[str]
@@ -607,6 +642,7 @@ class ContextIntervention(StrictModel):
     state: InterventionState
     prediction: str | None
     planned_for: str | None = None
+    if_then_plan: ShortText | None = None
     outcome: str | None
     user_appraisal: str | None
     unwanted_effects: str | None
@@ -668,6 +704,13 @@ class CaseContextEnvelope(StrictModel):
 
 class CaseContextResult(CaseContextEnvelope):
     pass
+
+
+class _ForgottenTopicsState(StrictModel):
+    """Encrypted tombstone record for forgotten topics and semantic round anchors."""
+
+    terms: list[str] = Field(default_factory=list)
+    anchors: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class MemoryError(RuntimeError):
@@ -744,6 +787,96 @@ class _VectorTable:
         values = self.matrix[: len(self.ids)] @ query_vector
         return dict(zip(self.ids, values.tolist(), strict=True))
 
+    def vector(self, entity_id: str) -> np.ndarray | None:
+        row = self.rows.get(entity_id)
+        if row is None:
+            return None
+        return self.matrix[row]
+
+    def max_similarity(self, anchors: np.ndarray) -> dict[str, float]:
+        if not self.ids or anchors.size == 0 or self.matrix.shape[1] != anchors.shape[1]:
+            return {}
+        similarities = self.matrix[: len(self.ids)] @ anchors.T
+        maxima = similarities.max(axis=1)
+        return dict(zip(self.ids, maxima.tolist(), strict=True))
+
+
+class _TokenIndex:
+    """In-RAM inverted token index for BM25 over active rounds (never persisted to SQLite)."""
+
+    def __init__(self) -> None:
+        self.doc_tfs: dict[int, dict[str, int]] = {}
+        self.doc_lengths: dict[int, int] = {}
+        self.doc_timestamps: dict[int, str] = {}
+        self.postings: dict[str, set[int]] = {}
+        self.total_length = 0
+
+    def put(self, round_id: int, created_at: str, tokens: list[str]) -> None:
+        if round_id in self.doc_tfs:
+            self.remove(round_id)
+        counts = dict(Counter(tokens))
+        length = len(tokens)
+        self.doc_tfs[round_id] = counts
+        self.doc_lengths[round_id] = length
+        self.doc_timestamps[round_id] = created_at
+        self.total_length += length
+        for token in counts:
+            self.postings.setdefault(token, set()).add(round_id)
+
+    def remove(self, round_id: int) -> None:
+        counts = self.doc_tfs.pop(round_id, None)
+        if counts is None:
+            return
+        self.total_length -= self.doc_lengths.pop(round_id, 0)
+        self.doc_timestamps.pop(round_id, None)
+        for token in counts:
+            posting = self.postings.get(token)
+            if posting is not None:
+                posting.discard(round_id)
+                if not posting:
+                    del self.postings[token]
+
+    def clear(self) -> None:
+        self.doc_tfs.clear()
+        self.doc_lengths.clear()
+        self.doc_timestamps.clear()
+        self.postings.clear()
+        self.total_length = 0
+
+    def score(
+        self, query_tokens: set[str], *, allowed_ids: set[int] | None = None
+    ) -> tuple[dict[int, float], dict[int, set[str]], dict[str, int], int]:
+        total_docs = len(self.doc_tfs) if allowed_ids is None else len(allowed_ids)
+        if not total_docs or not query_tokens:
+            return {}, {}, {}, total_docs
+        if allowed_ids is None:
+            avgdl = (self.total_length / len(self.doc_tfs)) if self.doc_tfs else 1.0
+        else:
+            allowed_len = sum(self.doc_lengths.get(doc_id, 0) for doc_id in allowed_ids)
+            avgdl = (allowed_len / total_docs) if allowed_len else 1.0
+        if avgdl <= 0.0:
+            avgdl = 1.0
+        scores: dict[int, float] = {}
+        matched: dict[int, set[str]] = {}
+        dfs: dict[str, int] = {}
+        for token in query_tokens:
+            posting = self.postings.get(token)
+            if not posting:
+                continue
+            doc_ids = posting if allowed_ids is None else (posting & allowed_ids)
+            df = len(doc_ids)
+            if not df:
+                continue
+            dfs[token] = df
+            idf = math.log((total_docs - df + 0.5) / (df + 0.5) + 1.0)
+            for doc_id in doc_ids:
+                tf = self.doc_tfs[doc_id][token]
+                dl = self.doc_lengths[doc_id]
+                denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl))
+                scores[doc_id] = scores.get(doc_id, 0.0) + idf * (tf * (BM25_K1 + 1.0)) / denom
+                matched.setdefault(doc_id, set()).add(token)
+        return scores, matched, dfs, total_docs
+
 
 @dataclass(frozen=True)
 class _Round:
@@ -788,12 +921,15 @@ class MemoryStore:
         self._local = threading.local()
         self._embedding_model = embedding_model or ("injected" if embedder else None)
         self._embedder = embedder or (Embedder(embedding_model) if embedding_model else None)
-        # Derived, in-process only: unit vectors keyed by entity and content hash, and the
-        # decrypted text of archived rounds, which never change once written. Both are rebuilt
-        # from SQLite on demand and pruned when their source rows disappear.
+        # Derived, in-process only: unit vectors keyed by entity and content hash, an inverted
+        # token index over active rounds for BM25, a bounded query-vector LRU, and the decrypted
+        # text of recently used rounds, which never change once written. Everything is rebuilt
+        # from encrypted SQLite on demand and pruned when its source rows disappear.
         self._cache_lock = threading.Lock()
         self._vector_tables: dict[str, _VectorTable] = {}
         self._round_cache: OrderedDict[int, _Round] = OrderedDict()
+        self._round_token_index = _TokenIndex()
+        self._query_vector_cache: OrderedDict[tuple[str, str], np.ndarray | None] = OrderedDict()
         if ephemeral:
             self.directory = Path(":memory:")
             self.database_path = Path(":memory:")
@@ -802,6 +938,7 @@ class MemoryStore:
                 ":memory:", autocommit=False, check_same_thread=False
             )
             self._ephemeral_database.execute("PRAGMA foreign_keys = ON")
+            self._ephemeral_database.execute("PRAGMA secure_delete = ON")
         else:
             self.directory = directory or Path.home() / ".filo"
             if (self.directory / LEGACY_THERAPIST_DATABASE).exists():
@@ -811,12 +948,28 @@ class MemoryStore:
                     "Use a new data directory."
                 )
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(self.directory, 0o700)
+            restrict_owner_only(self.directory, is_dir=True)
             self.database_path = self.directory / "filo.db"
             encryption_key = self._load_or_create_key()
-        self._cipher = Fernet(encryption_key)
-        self._hash_key = encryption_key
+        raw_key = base64.urlsafe_b64decode(encryption_key)
+        self._aead_key = HKDF(
+            algorithm=hashes.SHA256(), length=32, salt=None, info=HKDF_AEAD_INFO
+        ).derive(raw_key)
+        self._hash_key = HKDF(
+            algorithm=hashes.SHA256(), length=32, salt=None, info=HKDF_HMAC_INFO
+        ).derive(raw_key)
+        self._aead = AESGCM(self._aead_key)
+        self._legacy_fernet = Fernet(encryption_key)
+        self._legacy_hash_key = encryption_key
         self._initialize_schema()
+
+    def close(self) -> None:
+        """Clear in-process caches and close the ephemeral database if open."""
+        self._clear_caches()
+        if self._ephemeral_database is not None:
+            with self._ephemeral_lock:
+                self._ephemeral_database.close()
+                self._ephemeral_database = None
 
     def _initialize_schema(self) -> None:
         if self._ephemeral:
@@ -831,6 +984,7 @@ class MemoryStore:
         )
         try:
             database.execute("PRAGMA foreign_keys = ON")
+            database.execute("PRAGMA secure_delete = ON")
             try:
                 database.execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError as error:
@@ -850,6 +1004,8 @@ class MemoryStore:
                 self._transaction = None
         finally:
             database.close()
+        if self.database_path.exists():
+            restrict_owner_only(self.database_path)
 
     def _open_locked(self, database: sqlite3.Connection) -> None:
         tables = {
@@ -860,7 +1016,7 @@ class MemoryStore:
             self._apply_schema(fresh=True)
             return
         generation = _schema_generation(
-            self._read_state("schema_version") if "state" in tables else None
+            self._read_schema_marker(database) if "state" in tables else None
         )
         if generation is None or generation > SCHEMA_GENERATION:
             # Anything without a known marker, including a store written by a newer Filo, is
@@ -877,6 +1033,16 @@ class MemoryStore:
         if generation < SCHEMA_GENERATION:
             self._migrate(database, generation)
         self._apply_schema(fresh=False)
+
+    def _read_schema_marker(self, database: sqlite3.Connection) -> bytes | None:
+        """Read ``state.schema_version``, accepting filo-1 Fernet only during initial detection."""
+        row = database.execute("SELECT payload FROM state WHERE name = 'schema_version'").fetchone()
+        if row is None:
+            return None
+        payload: bytes = row[0]
+        if payload[:1] == AEAD_VERSION:
+            return self._decrypt(payload, aad=_aad("state", "schema_version"))
+        return self._decrypt_v1(payload)
 
     def _apply_schema(self, *, fresh: bool) -> None:
         # Individual statements, unlike executescript, stay inside one transaction, so the
@@ -1042,17 +1208,26 @@ class MemoryStore:
             database.execute(
                 "INSERT INTO sessions(id, started_at, last_activity_at, payload) "
                 "VALUES (?, ?, ?, ?)",
-                (session.id, timestamp, timestamp, self._encrypt_model(session)),
+                (
+                    session.id,
+                    timestamp,
+                    timestamp,
+                    self._encrypt_model(session, aad=_aad("sessions", session.id)),
+                ),
             )
         return session
 
     def active_session(self) -> SessionRecord | None:
         with self._connect() as database:
             row = database.execute(
-                "SELECT payload FROM sessions WHERE ended_at IS NULL "
+                "SELECT id, payload FROM sessions WHERE ended_at IS NULL "
                 "ORDER BY started_at DESC LIMIT 1"
             ).fetchone()
-        return None if row is None else self._decrypt_model(row[0], SessionRecord)
+        return (
+            None
+            if row is None
+            else self._decrypt_model(row[1], SessionRecord, aad=_aad("sessions", row[0]))
+        )
 
     def session_expired(self, session: SessionRecord, now: datetime | None = None) -> bool:
         return (now or _now()) - datetime.fromisoformat(session.last_activity_at) >= SESSION_GAP
@@ -1065,7 +1240,7 @@ class MemoryStore:
                 (
                     session.last_activity_at,
                     session.ended_at,
-                    self._encrypt_model(session),
+                    self._encrypt_model(session, aad=_aad("sessions", session.id)),
                     session.id,
                 ),
             )
@@ -1082,7 +1257,7 @@ class MemoryStore:
         ).fetchone()
         if row is None:
             return
-        stored = self._decrypt_model(row[0], SessionRecord)
+        stored = self._decrypt_model(row[0], SessionRecord, aad=_aad("sessions", session.id))
         if stored.reflection_withheld:
             session.reflection_withheld = True
         if stored.ended_at and not session.ended_at:
@@ -1149,14 +1324,17 @@ class MemoryStore:
         return session
 
     def list_sessions(self, limit: int | None = None) -> list[SessionRecord]:
-        sql = "SELECT payload FROM sessions ORDER BY started_at DESC"
+        sql = "SELECT id, payload FROM sessions ORDER BY started_at DESC"
         parameters: tuple[int, ...] = ()
         if limit is not None:
             sql += " LIMIT ?"
             parameters = (limit,)
         with self._connect() as database:
             rows = database.execute(sql, parameters).fetchall()
-        return [self._decrypt_model(row[0], SessionRecord) for row in rows]
+        return [
+            self._decrypt_model(payload, SessionRecord, aad=_aad("sessions", session_id))
+            for session_id, payload in rows
+        ]
 
     def save_turn(
         self,
@@ -1180,26 +1358,53 @@ class MemoryStore:
             cursor = database.execute(
                 "INSERT INTO messages(session_id, role, created_at, payload) "
                 "VALUES (?, 'user', ?, ?)",
-                (session.id, timestamp, self._encrypt_json({"content": user_text})),
+                (session.id, timestamp, b""),
             )
             if cursor.lastrowid is None:
                 raise RuntimeError("SQLite did not return an ID for the inserted user message.")
             user_message_id = cursor.lastrowid
             database.execute(
+                "UPDATE messages SET payload = ? WHERE id = ?",
+                (
+                    self._encrypt_json(
+                        {"content": user_text}, aad=_aad("messages", user_message_id, "user")
+                    ),
+                    user_message_id,
+                ),
+            )
+            assistant_cursor = database.execute(
                 "INSERT INTO messages(session_id, role, created_at, payload) "
                 "VALUES (?, 'assistant', ?, ?)",
-                (session.id, timestamp, self._encrypt_json(assistant_payload)),
+                (session.id, timestamp, b""),
+            )
+            if assistant_cursor.lastrowid is None:
+                raise RuntimeError(
+                    "SQLite did not return an ID for the inserted assistant message."
+                )
+            assistant_message_id = assistant_cursor.lastrowid
+            database.execute(
+                "UPDATE messages SET payload = ? WHERE id = ?",
+                (
+                    self._encrypt_json(
+                        assistant_payload, aad=_aad("messages", assistant_message_id, "assistant")
+                    ),
+                    assistant_message_id,
+                ),
             )
             self._keep_stored(database, session)
             database.execute(
                 "UPDATE sessions SET last_activity_at = ?, payload = ? WHERE id = ?",
-                (timestamp, self._encrypt_model(session), session.id),
+                (
+                    timestamp,
+                    self._encrypt_model(session, aad=_aad("sessions", session.id)),
+                    session.id,
+                ),
             )
         return user_message_id
 
     def load_session_history(self, session_id: str, limit: int | None = None) -> list[ModelMessage]:
         sql = (
-            "SELECT payload FROM messages WHERE session_id = ? AND role = 'assistant' "
+            "SELECT id, payload FROM messages WHERE session_id = ? AND role = 'assistant' "
             "ORDER BY id DESC"
         )
         parameters: tuple[str, int] | tuple[str] = (session_id,)
@@ -1210,9 +1415,11 @@ class MemoryStore:
             rows = database.execute(sql, parameters).fetchall()
         groups = [
             ModelMessagesTypeAdapter.validate_python(
-                self._decrypt_json(row[0]).get("model_messages", [])
+                self._decrypt_json(payload, aad=_aad("messages", message_id, "assistant")).get(
+                    "model_messages", []
+                )
             )
-            for row in reversed(rows)
+            for message_id, payload in reversed(rows)
         ]
         if limit is None:
             return [message for group in groups for message in group]
@@ -1231,22 +1438,30 @@ class MemoryStore:
             raise ValueError("Turn limit must be positive.")
         with self._connect() as database:
             rows = database.execute(
-                "SELECT role, payload FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                "SELECT id, role, payload FROM messages WHERE session_id = ? "
+                "ORDER BY id DESC LIMIT ?",
                 (session_id, turn_limit * 2),
             ).fetchall()
         return [
-            (role, self._decrypt_json(payload).get("content", ""))
-            for role, payload in reversed(rows)
+            (
+                role,
+                self._decrypt_json(payload, aad=_aad("messages", message_id, role)).get(
+                    "content", ""
+                ),
+            )
+            for message_id, role, payload in reversed(rows)
         ]
 
     def session_transcript(self, session_id: str, limit_chars: int | None = None) -> str:
         with self._connect() as database:
             rows = database.execute(
-                "SELECT role, payload FROM messages WHERE session_id = ? ORDER BY id",
+                "SELECT id, role, payload FROM messages WHERE session_id = ? ORDER BY id",
                 (session_id,),
             ).fetchall()
         lines = [
-            f"{role}: {self._decrypt_json(payload).get('content', '')}" for role, payload in rows
+            f"{role}: "
+            f"{self._decrypt_json(payload, aad=_aad('messages', mid, role)).get('content', '')}"
+            for mid, role, payload in rows
         ]
         if limit_chars is None:
             return "\n".join(lines)
@@ -1719,7 +1934,7 @@ class MemoryStore:
 
     def has_user_quote(self, quote: str, *, before_id: int | None = None) -> bool:
         """Whether an archived user message contains this exact wording."""
-        sql = "SELECT payload FROM messages WHERE role = 'user'"
+        sql = "SELECT id, payload FROM messages WHERE role = 'user'"
         parameters: tuple[int, ...] = ()
         if before_id is not None:
             sql += " AND id < ?"
@@ -1727,9 +1942,74 @@ class MemoryStore:
         with self._connect() as database:
             rows = database.execute(sql, parameters).fetchall()
         return any(
-            _supported_quote(quote, self._decrypt_json(payload).get("content", ""))
-            for (payload,) in rows
+            _supported_quote(
+                quote,
+                self._decrypt_json(payload, aad=_aad("messages", message_id, "user")).get(
+                    "content", ""
+                ),
+            )
+            for message_id, payload in rows
         )
+
+    def preview_forget_matches(
+        self,
+        quotes: Sequence[str] = (),
+        *,
+        round_ids: list[int] | None = None,
+        topic_terms: list[str] | None = None,
+        before_id: int | None = None,
+    ) -> dict[str, int]:
+        """Read-only preview of how many rounds, claims, and sessions a forget call would hit."""
+        wordings = [_normalized(quote) for quote in quotes if _normalized(quote)]
+        terms = list(dict.fromkeys(_normalized(t) for t in (topic_terms or []) if _normalized(t)))
+        excluded = self._excluded_round_ids()
+        refs = [
+            ref
+            for ref in self._round_refs()
+            if ref.id not in excluded and (before_id is None or ref.id < before_id)
+        ]
+        ref_by_id = {ref.id: ref for ref in refs}
+        explicit_ids = {rid for rid in (round_ids or []) if rid in ref_by_id}
+        matched_rounds = set(explicit_ids)
+        valid_wordings = [
+            wording
+            for wording in wordings
+            if len(re.findall(r"\w+", wording)) >= MIN_FORGET_QUOTE_WORDS
+        ]
+        if valid_wordings or terms:
+            for item in self._decrypt_rounds(refs):
+                if any(
+                    _carries(wording, item.user) or _carries(wording, item.assistant)
+                    for wording in valid_wordings
+                ) or any(
+                    _matches_topic_term(term, item.user)
+                    or _matches_topic_term(term, item.assistant)
+                    for term in terms
+                ):
+                    matched_rounds.add(item.id)
+        matched_claims = [
+            item
+            for item in self.list_claims()
+            if self._claim_matches_forget(item, valid_wordings, terms, matched_rounds)
+        ]
+        claim_round_ids = {
+            ref.message_id
+            for item in matched_claims
+            for ref in item.evidence
+            if ref.message_id in ref_by_id
+        }
+        all_rounds = matched_rounds | claim_round_ids
+        affected_sessions = {ref_by_id[rid].session_id for rid in all_rounds if rid in ref_by_id}
+        if terms:
+            for session in self.list_sessions():
+                session_text = " ".join([session.summary, *_reflection_values(session)])
+                if any(_matches_topic_term(term, session_text) for term in terms):
+                    affected_sessions.add(session.id)
+        return {
+            "matching_rounds": len(all_rounds),
+            "matching_claims": len(matched_claims),
+            "matching_sessions": len(affected_sessions),
+        }
 
     def forget_content(
         self,
@@ -1740,14 +2020,17 @@ class MemoryStore:
         now: datetime | None = None,
         *,
         keep_request_round: bool = False,
+        round_ids: list[int] | None = None,
+        topic_terms: list[str] | None = None,
     ) -> dict[str, object]:
         """Forget archived content the user asked about, whether or not it ever became a claim.
 
         Each quote must be exact wording from an earlier user message, and the request itself an
-        exact quote of the current one, so a refusal cannot be mined into a request. Forgetting
-        suppresses every round that carried the wording, archives claims built on it, and clears
-        the reflection of every closed session that contained such a round, because a summary can
-        paraphrase a story without repeating any of its words. The archive itself is kept.
+        exact quote of the current one, so a refusal cannot be mined into a request. Optional
+        ``round_ids`` and ``topic_terms`` extend forgetting to sibling rounds and multi-session
+        stories; when not a detail correction (``keep_request_round=False``), suppressed topic
+        terms and anchor embeddings are persisted encrypted in ``state`` so synonym or sibling
+        rounds stay hidden during retrieval. The archive itself is kept until local deletion.
 
         ``keep_request_round`` is for a correction of a concrete detail: the earlier wording is
         retired the same way, but the correcting message stays retrievable.
@@ -1758,9 +2041,9 @@ class MemoryStore:
             raise ValueError(
                 "A forget request may not quote across the negation that qualified it."
             )
-        wordings = [_normalized(quote) for quote in quotes]
-        if not wordings:
-            raise ValueError("Name at least one quote to forget.")
+        wordings = [_normalized(quote) for quote in quotes if _normalized(quote)]
+        if len(wordings) > MAX_FORGET_QUOTES:
+            raise ValueError(f"Forget at most {MAX_FORGET_QUOTES} quotes in one call.")
         for wording in wordings:
             if len(re.findall(r"\w+", wording)) < MIN_FORGET_QUOTE_WORDS:
                 raise ValueError(
@@ -1768,33 +2051,256 @@ class MemoryStore:
                 )
             if not self.has_user_quote(wording, before_id=evidence_message_id):
                 raise ValueError("Each quote to forget must come from an earlier user message.")
+        cleaned_terms = list(
+            dict.fromkeys(_normalized(term) for term in (topic_terms or []) if _normalized(term))
+        )
+        for term in cleaned_terms:
+            if len(term) < 2 or not _tokens(term):
+                raise ValueError("Each topic term to forget must name a concrete word or phrase.")
+            if not (
+                _supported_quote(term, evidence_text)
+                or self.has_user_quote(term, before_id=evidence_message_id)
+            ):
+                raise ValueError(
+                    "Each topic term to forget must come from this request or an earlier user "
+                    "message."
+                )
+        prior_refs = {ref.id: ref for ref in self._round_refs() if ref.id < evidence_message_id}
+        explicit_round_ids = list(dict.fromkeys(round_ids or []))
+        for rid in explicit_round_ids:
+            if rid not in prior_refs:
+                raise ValueError("Each round ID to forget must reference an earlier user message.")
+        if not wordings and not explicit_round_ids and not cleaned_terms:
+            raise ValueError("Name at least one quote to forget.")
+
         with self.transaction():
             # Not counted as a discard: this turn's own reply is queued after it and must not be
             # mistaken for a view rendered before a deletion.
             self._discard_telegram_output(count=False)
+            term_rounds = (
+                self._rounds_matching_terms(cleaned_terms, before_id=evidence_message_id)
+                if cleaned_terms
+                else set()
+            )
+            rounds = self._rounds_carrying(wordings) | set(explicit_round_ids) | term_rounds
+            if not keep_request_round:
+                rounds.add(evidence_message_id)
+            else:
+                rounds.discard(evidence_message_id)
             forgotten = [
                 item
                 for item in self.list_claims()
-                if any(
-                    _carries(wording, text) or _carries(text, wording)
-                    for wording in wordings
-                    for text in [item.content, *(ref.quote for ref in item.evidence if ref.quote)]
-                )
+                if self._claim_matches_forget(item, wordings, cleaned_terms, rounds)
             ]
+            # Anchor texts for semantic defense-in-depth (collected before suppressing rounds).
+            if not keep_request_round:
+                anchor_round_refs = [
+                    prior_refs[rid] for rid in sorted(rounds) if rid in prior_refs
+                ][:5]
+                anchor_texts: list[str] = [*wordings, *cleaned_terms]
+                for item in self._decrypt_rounds(anchor_round_refs):
+                    if item.user:
+                        anchor_texts.append(item.user)
+                self._record_forgotten_topics(cleaned_terms, anchor_texts)
             for item in forgotten:
                 self._forget_claim(item, now)
             for wording in sorted(wordings, key=len, reverse=True):
                 self._invalidate_derived_text(wording, "")
+            if cleaned_terms:
+                self._invalidate_derived_terms(cleaned_terms)
+                self._forget_choices_and_preferences_by_terms(cleaned_terms)
             self._forget_choices_and_preferences(wordings)
-            # A request names what it asks to forget, so its own round goes too; a correction's
-            # round holds the current truth and stays.
-            rounds = self._rounds_carrying(wordings) | {evidence_message_id}
-            if keep_request_round:
-                rounds.discard(evidence_message_id)
-            self._forget_rounds(rounds)
-        return {"rounds": len(rounds), "claims": [item.id for item in forgotten]}
+            affected_sessions = self._forget_rounds(rounds)
+            if cleaned_terms:
+                for session in self.list_sessions():
+                    session_text = " ".join([session.summary, *_reflection_values(session)])
+                    if any(_matches_topic_term(term, session_text) for term in cleaned_terms):
+                        if session.ended_at:
+                            _clear_session_reflection(session)
+                            self._delete_semantic_entities("session", [session.id])
+                        else:
+                            session.reflection_withheld = True
+                        self.save_session(session)
+                        affected_sessions.add(session.id)
+        return {
+            "rounds": len(rounds),
+            "claims": [item.id for item in forgotten],
+            "matching_rounds": len(rounds),
+            "matching_claims": len(forgotten),
+            "matching_sessions": len(affected_sessions),
+            "topic_terms": cleaned_terms,
+        }
 
-    def _forget_rounds(self, round_ids: set[int]) -> None:
+    def _claim_matches_forget(
+        self,
+        item: MemoryItem,
+        wordings: Sequence[str],
+        terms: Sequence[str],
+        round_ids: set[int],
+    ) -> bool:
+        texts = [item.content, *item.aliases, *(ref.quote for ref in item.evidence if ref.quote)]
+        if any(
+            _carries(wording, text) or _carries(text, wording)
+            for wording in wordings
+            for text in texts
+        ):
+            return True
+        if terms and any(_matches_topic_term(term, text) for term in terms for text in texts):
+            return True
+        return any(ref.message_id in round_ids for ref in item.evidence)
+
+    def _rounds_matching_terms(
+        self, terms: Sequence[str], *, before_id: int | None = None
+    ) -> set[int]:
+        if not terms:
+            return set()
+        refs = [ref for ref in self._round_refs() if before_id is None or ref.id < before_id]
+        return {
+            item.id
+            for item in self._decrypt_rounds(refs)
+            if any(
+                _matches_topic_term(term, item.user) or _matches_topic_term(term, item.assistant)
+                for term in terms
+            )
+        }
+
+    def _load_forgotten_topics(self) -> _ForgottenTopicsState:
+        payload = self._read_state("forgotten_topics")
+        return (
+            _ForgottenTopicsState()
+            if payload is None
+            else _ForgottenTopicsState.model_validate_json(payload)
+        )
+
+    def _record_forgotten_topics(self, terms: Sequence[str], anchor_texts: Sequence[str]) -> None:
+        state = self._load_forgotten_topics()
+        changed = False
+        existing_folded = {term.casefold() for term in state.terms}
+        for term in terms:
+            if term.casefold() not in existing_folded:
+                state.terms.append(term)
+                existing_folded.add(term.casefold())
+                changed = True
+        unique_anchors = list(dict.fromkeys(_normalized(text) for text in anchor_texts if text))
+        if unique_anchors and self._embedder is not None and self._embedding_model:
+            try:
+                embeddings = self._embedder.embed_documents_sync(unique_anchors).embeddings
+            except Exception:
+                embeddings = []
+            model_anchors = state.anchors.setdefault(self._embedding_model, [])
+            existing_b64 = set(model_anchors)
+            for vector in embeddings:
+                unit = _unit(vector)
+                if unit is None:
+                    continue
+                encoded = base64.b64encode(unit.astype("<f2").tobytes()).decode("ascii")
+                if encoded not in existing_b64:
+                    model_anchors.append(encoded)
+                    existing_b64.add(encoded)
+                    changed = True
+        if changed:
+            self._write_state("forgotten_topics", state.model_dump_json().encode())
+
+    def _forgotten_filter(self) -> tuple[list[str], np.ndarray | None]:
+        state = self._load_forgotten_topics()
+        terms = state.terms
+        if not self._embedding_model:
+            return terms, None
+        encoded_list = state.anchors.get(self._embedding_model, [])
+        if not encoded_list:
+            return terms, None
+        vectors: list[np.ndarray] = []
+        for encoded in encoded_list:
+            with suppress(Exception):
+                raw = base64.b64decode(encoded)
+                unit = _unit(np.frombuffer(raw, dtype="<f2").astype(np.float32))
+                if unit is not None:
+                    vectors.append(unit)
+        if not vectors:
+            return terms, None
+        dim = vectors[0].size
+        aligned = [vec for vec in vectors if vec.size == dim]
+        if not aligned:
+            return terms, None
+        return terms, np.vstack(aligned).astype(np.float32)
+
+    def _forget_choices_and_preferences_by_terms(self, terms: Sequence[str]) -> None:
+        def matched(*texts: str | None) -> bool:
+            return any(_matches_topic_term(term, text) for term in terms for text in texts if text)
+
+        self._delete_preferences(
+            [
+                item.id
+                for item in self.list_process_preferences()
+                if matched(item.content, item.evidence.quote)
+            ]
+        )
+        self._delete_support_choices(
+            [
+                item.id
+                for item in self.list_support_choices()
+                if matched(item.content, item.evidence.quote, item.barrier, item.preference)
+            ]
+        )
+
+    def _invalidate_derived_terms(self, terms: Sequence[str]) -> None:
+        formulation = self.load_formulation()
+        for field_name in ("accepted_focus", "proposed_focus"):
+            value = getattr(formulation, field_name)
+            if value and any(_matches_topic_term(term, value) for term in terms):
+                setattr(formulation, field_name, None)
+        self._save_formulation(formulation)
+        stopped: set[str] = set()
+        rewritten: dict[str, list[str]] = {"intervention": [], "session": []}
+        for intervention in self.list_interventions():
+            before = intervention.model_dump()
+            for field_name in (
+                "description",
+                "prediction",
+                "planned_for",
+                "if_then_plan",
+                "context",
+                "outcome",
+                "user_appraisal",
+                "unwanted_effects",
+                "follow_up_information",
+            ):
+                value = getattr(intervention, field_name)
+                if value and any(_matches_topic_term(term, value) for term in terms):
+                    setattr(intervention, field_name, None)
+            if not intervention.description:
+                intervention.description = "Content removed by user request."
+                intervention.state = InterventionState.STOPPED
+                stopped.add(intervention.id)
+            if intervention.model_dump() != before:
+                rewritten["intervention"].append(intervention.id)
+            self._save_intervention(intervention)
+        for session in self.list_sessions():
+            before = session.model_dump()
+            if session.summary and _matches_any_term(terms, session.summary):
+                session.summary = ""
+            for field_name in SESSION_REFLECTION_LIST_FIELDS:
+                setattr(
+                    session,
+                    field_name,
+                    [
+                        value
+                        for value in getattr(session, field_name)
+                        if not any(_matches_topic_term(term, value) for term in terms)
+                    ],
+                )
+            if session.model_dump() != before:
+                rewritten["session"].append(session.id)
+            self.save_session(session)
+        for entity_type, ids in rewritten.items():
+            self._delete_semantic_entities(entity_type, ids)
+        if stopped:
+            app = self.load_app_state()
+            if app.pending_intervention_id in stopped:
+                app.pending_intervention_id = None
+                self.save_app_state(app)
+
+    def _forget_rounds(self, round_ids: set[int]) -> set[str]:
         """Suppress rounds and every reflection that may paraphrase them."""
         self._suppress_rounds(round_ids)
         session_ids = {item.session_id for item in self._round_refs() if item.id in round_ids}
@@ -1807,16 +2313,22 @@ class MemoryStore:
             else:
                 session.reflection_withheld = True
             self.save_session(session)
+        return session_ids
 
     def reflection_withheld(self, session_id: str) -> bool:
         with self._connect() as database:
             row = database.execute(
                 "SELECT payload FROM sessions WHERE id = ?", (session_id,)
             ).fetchone()
-        return row is not None and self._decrypt_model(row[0], SessionRecord).reflection_withheld
+        return (
+            row is not None
+            and self._decrypt_model(
+                row[0], SessionRecord, aad=_aad("sessions", session_id)
+            ).reflection_withheld
+        )
 
     def list_claims(self, include_inactive: bool = False) -> list[MemoryItem]:
-        sql = "SELECT payload FROM memory_items"
+        sql = "SELECT id, payload FROM memory_items"
         parameters: tuple[str, ...] = ()
         if not include_inactive:
             sql += " WHERE lifecycle = ?"
@@ -1824,7 +2336,10 @@ class MemoryStore:
         sql += " ORDER BY last_seen_at DESC"
         with self._connect() as database:
             rows = database.execute(sql, parameters).fetchall()
-        return [self._decrypt_model(row[0], MemoryItem) for row in rows]
+        return [
+            self._decrypt_model(payload, MemoryItem, aad=_aad("memory_items", item_id))
+            for item_id, payload in rows
+        ]
 
     def claims_as_of(self, moment: datetime) -> list[MemoryItem]:
         """Claims the store held as true at ``moment``: observed by then, not yet superseded.
@@ -1894,9 +2409,14 @@ class MemoryStore:
     def list_process_preferences(self) -> list[ProcessPreference]:
         with self._connect() as database:
             rows = database.execute(
-                "SELECT payload FROM process_preferences ORDER BY updated_at DESC"
+                "SELECT id, payload FROM process_preferences ORDER BY updated_at DESC"
             ).fetchall()
-        return [self._decrypt_model(row[0], ProcessPreference) for row in rows]
+        return [
+            self._decrypt_model(
+                payload, ProcessPreference, aad=_aad("process_preferences", item_id)
+            )
+            for item_id, payload in rows
+        ]
 
     def record_support_choice(
         self,
@@ -1947,9 +2467,12 @@ class MemoryStore:
     def list_support_choices(self) -> list[SupportChoice]:
         with self._connect() as database:
             rows = database.execute(
-                "SELECT payload FROM support_choices ORDER BY updated_at DESC"
+                "SELECT id, payload FROM support_choices ORDER BY updated_at DESC"
             ).fetchall()
-        return [self._decrypt_model(row[0], SupportChoice) for row in rows]
+        return [
+            self._decrypt_model(payload, SupportChoice, aad=_aad("support_choices", item_id))
+            for item_id, payload in rows
+        ]
 
     def create_intervention(
         self,
@@ -1963,6 +2486,7 @@ class MemoryStore:
         evidence_text: str | None = None,
         prediction: str | None = None,
         planned_for: str | None = None,
+        if_then_plan: str | None = None,
         context: str | None = None,
         follow_up_information: str | None = None,
         now: datetime | None = None,
@@ -1995,6 +2519,7 @@ class MemoryStore:
             evidence_message_ids=[evidence_message_id],
             prediction=_normalized(prediction) if prediction else None,
             planned_for=_normalized(planned_for) if planned_for else None,
+            if_then_plan=_normalized(if_then_plan) if if_then_plan else None,
             context=_normalized(context) if context else None,
             follow_up_information=(
                 _normalized(follow_up_information) if follow_up_information else None
@@ -2016,6 +2541,7 @@ class MemoryStore:
         evidence_text: str | None = None,
         prediction: str | None = None,
         planned_for: str | None = None,
+        if_then_plan: str | None = None,
         context: str | None = None,
         outcome: str | None = None,
         user_appraisal: str | None = None,
@@ -2033,6 +2559,7 @@ class MemoryStore:
             ("description", description),
             ("prediction", prediction),
             ("planned_for", planned_for),
+            ("if_then_plan", if_then_plan),
             ("context", context),
             ("outcome", outcome),
             ("user_appraisal", user_appraisal),
@@ -2075,7 +2602,7 @@ class MemoryStore:
         )
 
     def list_interventions(self, active_only: bool = False) -> list[InterventionRecord]:
-        sql = "SELECT payload FROM interventions"
+        sql = "SELECT id, payload FROM interventions"
         parameters: tuple[str, ...] = ()
         if active_only:
             sql += " WHERE state IN (?, ?, ?, ?)"
@@ -2088,7 +2615,10 @@ class MemoryStore:
         sql += " ORDER BY updated_at DESC"
         with self._connect() as database:
             rows = database.execute(sql, parameters).fetchall()
-        return [self._decrypt_model(row[0], InterventionRecord) for row in rows]
+        return [
+            self._decrypt_model(payload, InterventionRecord, aad=_aad("interventions", record_id))
+            for record_id, payload in rows
+        ]
 
     def retrieve_case_context(
         self,
@@ -2097,27 +2627,39 @@ class MemoryStore:
         allow_index_write: bool = True,
         now: datetime | None = None,
         follow_up_before: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        session_id: str | None = None,
+        broad: bool = False,
     ) -> CaseContextResult:
         """Bounded case data for one query.
 
         ``follow_up_before`` is the start of a session on its first turn: experiments the person
         agreed to before it and has not reported on are then listed in ``follow_up_due``.
+        Optional ``since``/``until`` filter by ISO timestamp range, ``session_id`` drills into
+        non-excluded rounds of one session, and ``broad=True`` widens session-spread coverage.
         """
         current = now or _now()
+        since_dt = _parse_time_bound(since, end_of_day=False) if since else None
+        until_dt = _parse_time_bound(until, end_of_day=True) if until else None
         if not self._ephemeral:
             policy = self.load_app_state().retention_policy
             if policy != RetentionPolicy():
                 self.apply_retention(policy)
         # One query embedding serves every entity type in this retrieval.
         query_vector = self._query_vector(query)
-        query_tokens = _tokens(query)
+        query_entities = _named_tokens(query)
+        forgotten_terms, forgotten_anchors = self._forgotten_filter()
+
         claims = self.list_claims()
+        claim_texts = {item.id: " ".join([item.content, *item.aliases]) for item in claims}
         semantic_scores = self._semantic_text_scores(
             query_vector,
             "claim",
-            {item.id: " ".join([item.content, *item.aliases]) for item in claims},
+            claim_texts,
             allow_index_write=allow_index_write,
         )
+        claim_anchor_sims = self._anchor_similarities("claim", forgotten_anchors)
         app_state = self.load_app_state()
         pending_hypothesis_id = app_state.pending_hypothesis_id
         formulation = self.load_formulation()
@@ -2130,17 +2672,63 @@ class MemoryStore:
             for item in self.list_claims(include_inactive=True)
             if item.superseded_content
         }
-        ranked: list[ContextClaim] = []
-        for index, item in enumerate(claims):
-            semantic = semantic_scores.get(item.id)
-            lexical = (
-                min(len(query_tokens & _tokens(" ".join([item.content, *item.aliases]))), 3) / 3
+
+        visible_claims: list[MemoryItem] = []
+        for item in claims:
+            full_text = " ".join(
+                [item.content, *item.aliases, *(ref.quote or "" for ref in item.evidence)]
             )
-            stale = _is_stale_hypothesis(item)
+            if forgotten_terms and _matches_any_term(forgotten_terms, full_text):
+                continue
+            if claim_anchor_sims.get(item.id, 0.0) >= FORGOTTEN_ANCHOR_CEILING:
+                continue
+            pinned = item.id == pending_hypothesis_id or bool(item.conflict_ids)
+            if (
+                not pinned
+                and (since_dt is not None or until_dt is not None)
+                and not _time_range_overlaps(
+                    item.observed_at or item.first_seen_at,
+                    item.last_seen_at,
+                    since_dt,
+                    until_dt,
+                )
+            ):
+                continue
+            visible_claims.append(item)
+
+        claim_bm25, claim_matched, claim_dfs, claim_total = _bm25_scores(
+            query, {item.id: _token_list(claim_texts[item.id]) for item in visible_claims}
+        )
+        claim_bm25_pass = {
+            item.id
+            for item in visible_claims
+            if _bm25_passes(
+                claim_bm25.get(item.id, 0.0),
+                claim_matched.get(item.id, set()),
+                claim_dfs,
+                claim_total,
+                query_entities,
+            )
+        }
+        claim_rrf = _fuse_rrf(
+            [item.id for item in visible_claims],
+            semantic_scores,
+            claim_bm25,
+            bm25_eligible=claim_bm25_pass if query_vector is not None else None,
+            timestamps={item.id: item.last_seen_at for item in visible_claims},
+            now=current,
+        )
+
+        ranked: list[ContextClaim] = []
+        for index, item in enumerate(visible_claims):
+            semantic = semantic_scores.get(item.id)
+            bm25 = claim_bm25.get(item.id, 0.0)
+            lexical = min(bm25 / 5.0, 1.0) if bm25 > 0 else 0.0
+            stale = _is_stale_hypothesis(item, current)
             pinned = item.id == pending_hypothesis_id or bool(item.conflict_ids)
             relevant = (
                 pinned
-                or lexical > 0
+                or item.id in claim_bm25_pass
                 or (semantic is not None and semantic >= MIN_SEMANTIC_RELEVANCE)
             )
             if not relevant:
@@ -2183,7 +2771,7 @@ class MemoryStore:
             key=lambda item: (
                 item.id == pending_hypothesis_id,
                 bool(item.conflict_ids),
-                _context_claim_score(item),
+                claim_rrf.get(item.id, 0.0),
                 item.last_seen_at,
             ),
             reverse=True,
@@ -2203,6 +2791,7 @@ class MemoryStore:
                 not item.stale
                 or item.id == pending_hypothesis_id
                 or _context_claim_score(item) >= 0.5
+                or item.id in claim_bm25_pass
             )
         ][:8]
         visible = {item.id: item for item in [*user_reports, *hypotheses]}
@@ -2236,51 +2825,100 @@ class MemoryStore:
         # lifts its own evidence rounds even when the round text itself scores lower.
         claim_round_scores: dict[int, float] = {}
         for item in ranked:
+            boost = claim_rrf.get(item.id, 0.0)
             for reference in item.evidence:
                 claim_round_scores[reference.message_id] = max(
-                    claim_round_scores.get(reference.message_id, 0.0), _context_claim_score(item)
+                    claim_round_scores.get(reference.message_id, 0.0), boost
                 )
-        follow_up_due = (
+        active_session = self.active_session()
+        prior_cutoff = follow_up_before or (
+            active_session.started_at if active_session is not None else None
+        )
+        unreviewed_prior_agreed = (
             [
                 item.id
                 for item in self.list_interventions(active_only=True)
                 if item.state is InterventionState.AGREED
                 and not item.outcome
-                and item.updated_at < follow_up_before
+                and item.updated_at < prior_cutoff
             ][:3]
-            if follow_up_before
+            if prior_cutoff
             else []
         )
+        follow_up_due = unreviewed_prior_agreed if follow_up_before else []
         interventions = self._relevant_interventions(
             query,
             query_vector,
             app_state.pending_intervention_id,
             allow_index_write=allow_index_write,
-            pinned=set(follow_up_due),
+            pinned=set(unreviewed_prior_agreed),
+            query_entities=query_entities,
+            now=current,
         )
-        interventions.sort(key=lambda item: item.id not in follow_up_due)
+        interventions.sort(
+            key=lambda item: (item.id not in follow_up_due, item.id not in unreviewed_prior_agreed)
+        )
+        session_limit = BROAD_SESSION_LIMIT if broad else DEFAULT_SESSION_LIMIT
+        excerpt_limit = BROAD_EXCERPT_LIMIT if broad else DEFAULT_EXCERPT_LIMIT
         latest, sessions = self._relevant_sessions(
-            query, query_vector, allow_index_write=allow_index_write
+            query,
+            query_vector,
+            allow_index_write=allow_index_write,
+            since_dt=since_dt,
+            until_dt=until_dt,
+            session_id=session_id,
+            query_entities=query_entities,
+            forgotten_terms=forgotten_terms,
+            forgotten_anchors=forgotten_anchors,
+            now=current,
         )
         excerpts = self._relevant_excerpts(
-            query, query_vector, claim_round_scores, allow_index_write=allow_index_write
+            query,
+            query_vector,
+            claim_round_scores,
+            allow_index_write=allow_index_write,
+            since_dt=since_dt,
+            until_dt=until_dt,
+            session_id=session_id,
+            broad=broad,
+            limit=excerpt_limit,
+            query_entities=query_entities,
+            forgotten_terms=forgotten_terms,
+            forgotten_anchors=forgotten_anchors,
+            now=current,
         )
         support_choices = self._relevant_support_choices(
-            query, query_vector, allow_index_write=allow_index_write
+            query,
+            query_vector,
+            allow_index_write=allow_index_write,
+            query_entities=query_entities,
+            forgotten_terms=forgotten_terms,
+            now=current,
         )
-        preferences = self.list_process_preferences()
+        preferences = [
+            item
+            for item in self.list_process_preferences()
+            if not (forgotten_terms and _matches_any_term(forgotten_terms, item.content))
+        ]
         preference_scores = self._semantic_text_scores(
             query_vector,
             "preference",
             {item.id: item.content for item in preferences},
             allow_index_write=allow_index_write,
         )
+        pref_bm25, _, _, _ = _bm25_scores(
+            query, {item.id: _token_list(item.content) for item in preferences}
+        )
+        pref_rrf = _fuse_rrf(
+            [item.id for item in preferences],
+            preference_scores,
+            pref_bm25,
+            timestamps={item.id: item.updated_at for item in preferences},
+            now=current,
+        )
         # Ranked by relevance to the turn, newest first among equals, rather than by recency alone.
         preferences.sort(
-            key=lambda item: (
-                _hybrid_text_score(query, item.content, preference_scores.get(item.id)),
-                item.updated_at,
-            ),
+            key=lambda item: (pref_rrf.get(item.id, 0.0), item.updated_at),
             reverse=True,
         )
         return CaseContextResult(
@@ -2297,7 +2935,7 @@ class MemoryStore:
             hypotheses=hypotheses[:10],
             rejected_hypotheses=rejected[:5],
             conflicts=conflicts[:5],
-            relevant_sessions=sessions[:3],
+            relevant_sessions=sessions[:session_limit],
             active_interventions=interventions[:5],
             follow_up_due=follow_up_due,
             process_preferences=[
@@ -2311,35 +2949,56 @@ class MemoryStore:
                 for item in preferences[:10]
             ],
             support_choices=support_choices[:10],
-            relevant_excerpts=excerpts[:5],
+            relevant_excerpts=excerpts[:excerpt_limit],
         )
 
     def _relevant_support_choices(
-        self, query: str, query_vector: np.ndarray | None, *, allow_index_write: bool
+        self,
+        query: str,
+        query_vector: np.ndarray | None,
+        *,
+        allow_index_write: bool,
+        query_entities: set[str] | None = None,
+        forgotten_terms: Sequence[str] = (),
+        now: datetime | None = None,
     ) -> list[ContextSupportChoice]:
-        items = self.list_support_choices()
-        texts = {
-            item.id: " ".join(
-                value for value in (item.content, item.barrier, item.preference) if value
-            )
-            for item in items
-        }
+        items = [
+            item
+            for item in self.list_support_choices()
+            if not (forgotten_terms and _matches_any_term(forgotten_terms, _support_text(item)))
+        ]
+        texts = {item.id: _support_text(item) for item in items}
         scores = self._semantic_text_scores(
             query_vector, "support", texts, allow_index_write=allow_index_write
         )
+        bm25, matched, dfs, total = _bm25_scores(
+            query, {item.id: _token_list(texts[item.id]) for item in items}
+        )
+        entities = query_entities if query_entities is not None else _named_tokens(query)
+        bm25_pass = {
+            item.id
+            for item in items
+            if _bm25_passes(
+                bm25.get(item.id, 0.0), matched.get(item.id, set()), dfs, total, entities
+            )
+        }
+        rrf = _fuse_rrf(
+            [item.id for item in items],
+            scores,
+            bm25,
+            bm25_eligible=bm25_pass if query_vector is not None else None,
+            timestamps={item.id: item.updated_at for item in items},
+            now=now or _now(),
+        )
         ranked = sorted(
             items,
-            key=lambda item: (
-                _hybrid_text_score(query, texts[item.id], scores.get(item.id)),
-                item.updated_at,
-            ),
+            key=lambda item: (rrf.get(item.id, 0.0), item.updated_at),
             reverse=True,
         )
         return [
             ContextSupportChoice.model_validate(item, from_attributes=True)
             for item in ranked
-            if _lexical_score(query, texts[item.id]) > 0
-            or scores.get(item.id, 0.0) >= MIN_SEMANTIC_RELEVANCE
+            if item.id in bm25_pass or scores.get(item.id, 0.0) >= MIN_SEMANTIC_RELEVANCE
         ]
 
     def _relevant_interventions(
@@ -2350,32 +3009,39 @@ class MemoryStore:
         *,
         allow_index_write: bool,
         pinned: set[str] | None = None,
+        query_entities: set[str] | None = None,
+        now: datetime | None = None,
     ) -> list[ContextIntervention]:
         items = self.list_interventions(active_only=True)
-        text = {
-            item.id: " ".join(
-                value
-                for value in (
-                    item.description,
-                    item.prediction,
-                    item.planned_for,
-                    item.context,
-                    item.outcome,
-                    item.user_appraisal,
-                    item.unwanted_effects,
-                    item.follow_up_information,
-                )
-                if value
-            )
-            for item in items
-        }
+        texts = {item.id: _intervention_text(item) for item in items}
         scores = self._semantic_text_scores(
-            query_vector, "intervention", text, allow_index_write=allow_index_write
+            query_vector, "intervention", texts, allow_index_write=allow_index_write
         )
+        bm25, matched, dfs, total = _bm25_scores(
+            query, {item.id: _token_list(texts[item.id]) for item in items}
+        )
+        entities = query_entities if query_entities is not None else _named_tokens(query)
+        bm25_pass = {
+            item.id
+            for item in items
+            if _bm25_passes(
+                bm25.get(item.id, 0.0), matched.get(item.id, set()), dfs, total, entities
+            )
+        }
+        rrf = _fuse_rrf(
+            [item.id for item in items],
+            scores,
+            bm25,
+            bm25_eligible=bm25_pass if query_vector is not None else None,
+            timestamps={item.id: item.updated_at for item in items},
+            now=now or _now(),
+        )
+        pinned_ids = pinned or set()
         items.sort(
             key=lambda item: (
                 item.id == pending_id,
-                _hybrid_text_score(query, text[item.id], scores.get(item.id)),
+                item.id in pinned_ids,
+                rrf.get(item.id, 0.0),
                 item.updated_at,
             ),
             reverse=True,
@@ -2388,6 +3054,7 @@ class MemoryStore:
                 state=item.state,
                 prediction=item.prediction,
                 planned_for=item.planned_for,
+                if_then_plan=item.if_then_plan,
                 outcome=item.outcome,
                 user_appraisal=item.user_appraisal,
                 unwanted_effects=item.unwanted_effects,
@@ -2399,14 +3066,25 @@ class MemoryStore:
             )
             for item in items
             if item.id == pending_id
-            or item.id in (pinned or set())
-            or _lexical_score(query, text[item.id]) > 0
+            or item.id in pinned_ids
+            or item.id in bm25_pass
             or scores.get(item.id, 0.0) >= MIN_SEMANTIC_RELEVANCE
             or item.unwanted_effects is not None
         ]
 
     def _relevant_sessions(
-        self, query: str, query_vector: np.ndarray | None, *, allow_index_write: bool
+        self,
+        query: str,
+        query_vector: np.ndarray | None,
+        *,
+        allow_index_write: bool,
+        since_dt: datetime | None = None,
+        until_dt: datetime | None = None,
+        session_id: str | None = None,
+        query_entities: set[str] | None = None,
+        forgotten_terms: Sequence[str] = (),
+        forgotten_anchors: np.ndarray | None = None,
+        now: datetime | None = None,
     ) -> tuple[ContextSession | None, list[ContextSession]]:
         """Return the most recent closed session, always, and the relevant earlier ones.
 
@@ -2415,27 +3093,126 @@ class MemoryStore:
         """
         closed = [item for item in self.list_sessions() if item.ended_at]
         latest = max(closed, key=lambda item: item.ended_at or "", default=None)
-        sessions = [item for item in closed if item is not latest]
-        texts = {item.id: " ".join([item.summary, *_reflection_values(item)]) for item in sessions}
+        all_texts = {item.id: _session_text(item) for item in closed}
         scores = self._semantic_text_scores(
-            query_vector, "session", texts, allow_index_write=allow_index_write
+            query_vector,
+            "session",
+            {item.id: all_texts[item.id] for item in closed if item is not latest},
+            allow_index_write=allow_index_write,
+        )
+        session_anchor_sims = self._anchor_similarities("session", forgotten_anchors)
+
+        def _is_forgotten_session(item: SessionRecord) -> bool:
+            if forgotten_terms and _matches_any_term(forgotten_terms, all_texts[item.id]):
+                return True
+            return session_anchor_sims.get(item.id, 0.0) >= FORGOTTEN_ANCHOR_CEILING
+
+        latest_context: ContextSession | None = None
+        if latest is not None:
+            if _is_forgotten_session(latest):
+                cleared = latest.model_copy(deep=True)
+                _clear_session_reflection(cleared)
+                latest_context = _context_session(cleared, None)
+            else:
+                latest_context = _context_session(latest, None)
+
+        if session_id is not None:
+            target = next((item for item in closed if item.id == session_id), None)
+            if target is None or _is_forgotten_session(target):
+                return latest_context, []
+            return latest_context, [_context_session(target, scores.get(target.id))]
+
+        sessions = [
+            item
+            for item in closed
+            if item is not latest
+            and not _is_forgotten_session(item)
+            and (
+                (since_dt is None and until_dt is None)
+                or _time_range_overlaps(
+                    item.started_at, item.ended_at or item.last_activity_at, since_dt, until_dt
+                )
+            )
+        ]
+        bm25, matched, dfs, total = _bm25_scores(
+            query, {item.id: _token_list(all_texts[item.id]) for item in sessions}
+        )
+        entities = query_entities if query_entities is not None else _named_tokens(query)
+        bm25_pass = {
+            item.id
+            for item in sessions
+            if _bm25_passes(
+                bm25.get(item.id, 0.0), matched.get(item.id, set()), dfs, total, entities
+            )
+        }
+        rrf = _fuse_rrf(
+            [item.id for item in sessions],
+            scores,
+            bm25,
+            bm25_eligible=bm25_pass if query_vector is not None else None,
+            timestamps={item.id: item.ended_at or item.last_activity_at for item in sessions},
+            now=now or _now(),
         )
         sessions.sort(
-            key=lambda item: (
-                _hybrid_text_score(query, texts[item.id], scores.get(item.id)),
-                item.ended_at or "",
-            ),
+            key=lambda item: (rrf.get(item.id, 0.0), item.ended_at or ""),
             reverse=True,
         )
         selected = [
             item
             for item in sessions
-            if _is_relevant(_lexical_score(query, texts[item.id]), scores.get(item.id))
+            if item.id in bm25_pass or scores.get(item.id, 0.0) >= MIN_SEMANTIC_RELEVANCE
         ]
+        if not selected and (since_dt is not None or until_dt is not None):
+            selected = sorted(sessions, key=lambda item: item.ended_at or "", reverse=True)
         return (
-            None if latest is None else _context_session(latest, None),
+            latest_context,
             [_context_session(item, scores.get(item.id)) for item in selected],
         )
+
+    def _sync_round_token_index(self, refs: dict[int, _RoundRef]) -> None:
+        """Keep the in-RAM inverted BM25 token index aligned with active (non-excluded) rounds."""
+        with self._cache_lock:
+            stale = [
+                round_id
+                for round_id, ts in list(self._round_token_index.doc_timestamps.items())
+                if round_id not in refs or refs[round_id].created_at != ts
+            ]
+            for round_id in stale:
+                self._round_token_index.remove(round_id)
+            missing = [
+                ref
+                for round_id, ref in refs.items()
+                if round_id not in self._round_token_index.doc_tfs
+            ]
+        if not missing:
+            return
+        decrypted = list(self._decrypt_rounds(missing))
+        with self._cache_lock:
+            for item in decrypted:
+                if item.id in refs and refs[item.id].created_at == item.created_at:
+                    self._round_token_index.put(item.id, item.created_at, _token_list(item.text))
+
+    def _anchor_similarities(
+        self, entity_type: str, anchors: np.ndarray | None
+    ) -> dict[str, float]:
+        if anchors is None:
+            return {}
+        with self._cache_lock:
+            table = self._vector_tables.get(entity_type)
+            if table is None:
+                return {}
+            return table.max_similarity(anchors)
+
+    def _exceeds_forgotten_anchors(self, text: str, anchors: np.ndarray | None) -> bool:
+        if anchors is None or self._embedder is None:
+            return False
+        try:
+            vec = _unit(self._embedder.embed_documents_sync([text]).embeddings[0])
+        except Exception:
+            return False
+        if vec is None or vec.size != anchors.shape[1]:
+            return False
+        return float((anchors @ vec).max()) >= FORGOTTEN_ANCHOR_CEILING
 
     def _relevant_excerpts(
         self,
@@ -2444,9 +3221,29 @@ class MemoryStore:
         claim_round_scores: dict[int, float],
         *,
         allow_index_write: bool,
+        since_dt: datetime | None = None,
+        until_dt: datetime | None = None,
+        session_id: str | None = None,
+        broad: bool = False,
+        limit: int = DEFAULT_EXCERPT_LIMIT,
+        query_entities: set[str] | None = None,
+        forgotten_terms: Sequence[str] = (),
+        forgotten_anchors: np.ndarray | None = None,
+        now: datetime | None = None,
     ) -> list[ContextExcerpt]:
         excluded = self._excluded_round_ids()
-        refs = {item.id: item for item in self._round_refs() if item.id not in excluded}
+        all_active_refs = {item.id: item for item in self._round_refs() if item.id not in excluded}
+        self._sync_round_token_index(all_active_refs)
+
+        refs = {
+            rid: ref
+            for rid, ref in all_active_refs.items()
+            if (session_id is None or ref.session_id == session_id)
+            and _in_time_range(ref.created_at, since_dt, until_dt)
+        }
+        if not refs:
+            return []
+
         # A round never changes once written, so its ID and timestamp identify its content
         # without decrypting it; both are plaintext columns already, so the key reveals nothing
         # an HMAC would hide. Newest first: the embedding budget goes to recent rounds.
@@ -2465,39 +3262,197 @@ class MemoryStore:
             allow_index_write=allow_index_write,
             embed_limit=MAX_ROUND_EMBEDDINGS_PER_RETRIEVAL,
         )
-        # Only a bounded candidate set is decrypted for lexical scoring: the best semantic
-        # matches, the most recent rounds (which also covers rounds not yet embedded), and the
-        # rounds that matching claims point to.
-        best = sorted(scores, key=scores.__getitem__, reverse=True)[:ROUND_LEXICAL_CANDIDATES]
-        candidate_ids = {
-            *(int(item) for item in best),
-            *sorted(refs, reverse=True)[:ROUND_LEXICAL_CANDIDATES],
-            *(item for item in claim_round_scores if item in refs),
+        anchor_sims = self._anchor_similarities("round", forgotten_anchors)
+        blocked_by_anchor = {
+            int(entity_id)
+            for entity_id, sim in anchor_sims.items()
+            if sim >= FORGOTTEN_ANCHOR_CEILING
         }
-        rounds = self._cached_rounds([refs[item] for item in sorted(candidate_ids)])
+
+        if session_id is not None:
+            ordered_refs = [
+                ref
+                for ref in sorted(refs.values(), key=lambda item: item.id)
+                if ref.id not in blocked_by_anchor
+            ]
+            loaded_rounds = self._cached_rounds(ordered_refs)
+            results: list[ContextExcerpt] = []
+            for ref in ordered_refs:
+                item = loaded_rounds.get(ref.id)
+                if item is None:
+                    continue
+                if forgotten_terms and _matches_any_term(forgotten_terms, item.text):
+                    continue
+                if (
+                    forgotten_anchors is not None
+                    and str(item.id) not in anchor_sims
+                    and self._exceeds_forgotten_anchors(item.text, forgotten_anchors)
+                ):
+                    continue
+                results.append(
+                    ContextExcerpt(
+                        message_id=item.id,
+                        quote=item.user,
+                        assistant_reply=item.assistant,
+                        created_at=item.created_at,
+                        semantic_relevance=scores.get(str(item.id)),
+                        lexical_relevance=0.0,
+                    )
+                )
+                if len(results) >= max(limit, BROAD_EXCERPT_LIMIT):
+                    break
+            return results
+
+        allowed_ids = {rid for rid in refs if rid not in blocked_by_anchor}
+        if not allowed_ids:
+            return []
         query_tokens = _tokens(query)
-        candidates: list[tuple[float, int, _Round, float | None, int]] = []
-        for item in rounds.values():
-            semantic = scores.get(str(item.id))
-            overlap = len(query_tokens & item.tokens)
-            pointer = claim_round_scores.get(item.id)
-            if pointer is None and not _is_relevant(overlap, semantic, MIN_ROUND_RELEVANCE):
+        entities = query_entities if query_entities is not None else _named_tokens(query)
+        with self._cache_lock:
+            bm25_scores, matched_terms, dfs, total_docs = self._round_token_index.score(
+                query_tokens, allowed_ids=allowed_ids
+            )
+        bm25_pass = {
+            rid
+            for rid, bm25 in bm25_scores.items()
+            if _bm25_passes(bm25, matched_terms.get(rid, set()), dfs, total_docs, entities)
+        }
+        semantic_pass = {
+            int(entity_id)
+            for entity_id, sim in scores.items()
+            if int(entity_id) in allowed_ids and sim >= MIN_ROUND_RELEVANCE
+        }
+        pointer_pass = {rid for rid in claim_round_scores if rid in allowed_ids}
+        accepted_ids = bm25_pass | semantic_pass | pointer_pass
+
+        if not accepted_ids and (since_dt is not None or until_dt is not None):
+            accepted_ids = set(sorted(allowed_ids, reverse=True)[: max(limit * 4, 32)])
+        if not accepted_ids:
+            return []
+
+        accepted_list = sorted(accepted_ids)
+        rrf_scores = _fuse_rrf(
+            accepted_list,
+            {rid: scores[str(rid)] for rid in accepted_list if str(rid) in scores},
+            bm25_scores,
+            bm25_eligible=bm25_pass if query_vector is not None else None,
+            timestamps={rid: refs[rid].created_at for rid in accepted_list},
+            now=now or _now(),
+        )
+        combined_scores = {
+            rid: max(rrf_scores.get(rid, 0.0), claim_round_scores.get(rid, 0.0))
+            for rid in accepted_list
+        }
+        pool_ids = sorted(
+            accepted_list,
+            key=lambda rid: (combined_scores[rid], rid),
+            reverse=True,
+        )[: max(limit * 5, 48)]
+
+        loaded = self._cached_rounds([refs[rid] for rid in pool_ids])
+        filtered_pool: list[tuple[float, _Round]] = []
+        for rid in pool_ids:
+            item = loaded.get(rid)
+            if item is None:
                 continue
-            lexical = min(overlap, 3) / 3
-            score = lexical if semantic is None else 0.7 * max(0.0, semantic) + 0.3 * lexical
-            candidates.append((max(score, pointer or 0.0), item.id, item, semantic, overlap))
-        candidates.sort(key=lambda value: (value[0], value[1]), reverse=True)
+            if forgotten_terms and _matches_any_term(forgotten_terms, item.text):
+                continue
+            if (
+                forgotten_anchors is not None
+                and str(rid) not in anchor_sims
+                and self._exceeds_forgotten_anchors(item.text, forgotten_anchors)
+            ):
+                continue
+            filtered_pool.append((combined_scores[rid], item))
+
+        if not filtered_pool:
+            return []
+
+        selected_rounds = self._select_mmr_rounds(
+            filtered_pool,
+            limit=limit,
+            broad=broad,
+        )
         return [
             ContextExcerpt(
                 message_id=item.id,
                 quote=item.user,
                 assistant_reply=item.assistant,
                 created_at=item.created_at,
-                semantic_relevance=semantic,
-                lexical_relevance=min(overlap, 3) / 3,
+                semantic_relevance=scores.get(str(item.id)),
+                lexical_relevance=(
+                    min(bm25_scores.get(item.id, 0.0) / 5.0, 1.0)
+                    if bm25_scores.get(item.id, 0.0) > 0
+                    else 0.0
+                ),
             )
-            for _score, _id, item, semantic, overlap in candidates[:5]
+            for item in selected_rounds
         ]
+
+    def _select_mmr_rounds(
+        self,
+        pool: list[tuple[float, _Round]],
+        *,
+        limit: int,
+        broad: bool,
+    ) -> list[_Round]:
+        """Select up to ``limit`` rounds via MMR (lambda=0.75) with a soft per-session cap."""
+        if not pool or limit <= 0:
+            return []
+        max_rel = max((score for score, _ in pool), default=0.0)
+        norm_rel = {item.id: (score / max_rel if max_rel > 0 else 1.0) for score, item in pool}
+        with self._cache_lock:
+            table = self._vector_tables.get("round")
+            vectors: dict[int, np.ndarray | None] = {
+                item.id: (table.vector(str(item.id)) if table is not None else None)
+                for _, item in pool
+            }
+
+        def similarity(left: _Round, right: _Round) -> float:
+            left_vec = vectors.get(left.id)
+            right_vec = vectors.get(right.id)
+            if left_vec is not None and right_vec is not None and left_vec.size == right_vec.size:
+                return max(0.0, float(left_vec @ right_vec))
+            union = left.tokens | right.tokens
+            if not union:
+                return 0.0
+            return len(left.tokens & right.tokens) / len(union)
+
+        remaining = [item for _, item in pool]
+        selected: list[_Round] = []
+        session_counts: Counter[str] = Counter()
+
+        while remaining and len(selected) < limit:
+            if broad:
+                unseen = [item for item in remaining if session_counts[item.session_id] == 0]
+                under_cap = unseen or [
+                    item
+                    for item in remaining
+                    if session_counts[item.session_id] < MAX_EXCERPTS_PER_SESSION
+                ]
+            else:
+                under_cap = [
+                    item
+                    for item in remaining
+                    if session_counts[item.session_id] < MAX_EXCERPTS_PER_SESSION
+                ]
+            candidates = under_cap if under_cap else remaining
+            if not selected:
+                best = candidates[0]
+            else:
+                best = max(
+                    candidates,
+                    key=lambda item: (
+                        MMR_LAMBDA * norm_rel[item.id]
+                        - (1.0 - MMR_LAMBDA) * max(similarity(item, chosen) for chosen in selected),
+                        norm_rel[item.id],
+                        item.id,
+                    ),
+                )
+            selected.append(best)
+            session_counts[best.session_id] += 1
+            remaining.remove(best)
+        return selected
 
     def consolidation_rounds(self, session_id: str) -> list[tuple[str, str, str]]:
         """Dated rounds of one session that consolidation may summarize.
@@ -2542,7 +3497,10 @@ class MemoryStore:
         # Reads and writes share one transaction, so a record changed by another process in
         # between is not overwritten with the snapshot read here.
         with self.transaction():
-            return self._apply_retention(policy, dry_run=dry_run, now=now)
+            result = self._apply_retention(policy, dry_run=dry_run, now=now)
+            if not dry_run and any(result.values()):
+                self._schedule_vacuum()
+            return result
 
     def _apply_retention(
         self, policy: RetentionPolicy | None, *, dry_run: bool, now: datetime | None
@@ -2626,39 +3584,48 @@ class MemoryStore:
 
     def delete_session(self, session_id: str) -> bool:
         with self.transaction():
-            with self._connect() as database:
-                rows = database.execute(
-                    "SELECT id FROM messages WHERE session_id = ?", (session_id,)
-                ).fetchall()
-                exists = database.execute(
-                    "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
-                ).fetchone()
-            if exists is None:
-                return False
-            self._discard_telegram_output()
-            self._delete_message_ids([row[0] for row in rows])
-            with self._connect() as database:
-                database.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-            self._delete_semantic_entities("session", [session_id])
-            self._refresh_formulation_links()
-            self._clean_pending_ids()
-            return True
+            deleted = self._delete_session(session_id)
+            if deleted:
+                self._schedule_vacuum()
+            return deleted
+
+    def _delete_session(self, session_id: str) -> bool:
+        with self._connect() as database:
+            rows = database.execute(
+                "SELECT id FROM messages WHERE session_id = ?", (session_id,)
+            ).fetchall()
+            exists = database.execute(
+                "SELECT 1 FROM sessions WHERE id = ?", (session_id,)
+            ).fetchone()
+        if exists is None:
+            return False
+        self._discard_telegram_output()
+        self._delete_message_ids([row[0] for row in rows])
+        with self._connect() as database:
+            database.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        self._delete_semantic_entities("session", [session_id])
+        self._refresh_formulation_links()
+        self._clean_pending_ids()
+        return True
 
     def delete_before(self, before: datetime) -> dict[str, int]:
         if before.tzinfo is None:
             before = before.replace(tzinfo=UTC)
-        sessions = [
-            item
-            for item in self.list_sessions()
-            if datetime.fromisoformat(item.ended_at or item.last_activity_at) < before
-        ]
-        deleted = sum(self.delete_session(item.id) for item in sessions)
-        with self.transaction(), self._connect() as database:
-            checks = database.execute(
-                "DELETE FROM wellbeing_checks WHERE created_at < ?", (_iso(before),)
-            ).rowcount
-            if checks:
-                self._discard_telegram_output()
+        with self.transaction():
+            sessions = [
+                item
+                for item in self.list_sessions()
+                if datetime.fromisoformat(item.ended_at or item.last_activity_at) < before
+            ]
+            deleted = sum(self._delete_session(item.id) for item in sessions)
+            with self._connect() as database:
+                checks = database.execute(
+                    "DELETE FROM wellbeing_checks WHERE created_at < ?", (_iso(before),)
+                ).rowcount
+                if checks:
+                    self._discard_telegram_output()
+            if deleted or checks:
+                self._schedule_vacuum()
         return {"sessions": deleted, "wellbeing_checks": checks}
 
     def export(self) -> dict[str, Any]:
@@ -2668,7 +3635,7 @@ class MemoryStore:
             ).fetchall()
         messages = []
         for row in rows:
-            payload = self._decrypt_json(row[4])
+            payload = self._decrypt_json(row[4], aad=_aad("messages", row[0], row[2]))
             message: dict[str, Any] = {
                 "id": row[0],
                 "session_id": row[1],
@@ -2734,16 +3701,25 @@ class MemoryStore:
         with self._connect() as database:
             database.execute(
                 "INSERT INTO wellbeing_checks(id, created_at, payload) VALUES (?, ?, ?)",
-                (check.id, check.created_at, self._encrypt_model(check)),
+                (
+                    check.id,
+                    check.created_at,
+                    self._encrypt_model(check, aad=_aad("wellbeing_checks", check.id)),
+                ),
             )
         return check
 
     def list_wellbeing_checks(self) -> list[WellbeingCheck]:
         with self._connect() as database:
             rows = database.execute(
-                "SELECT payload FROM wellbeing_checks ORDER BY created_at, id"
+                "SELECT id, payload FROM wellbeing_checks ORDER BY created_at, id"
             ).fetchall()
-        return [WellbeingCheck.model_validate(self._decrypt_json(row[0])) for row in rows]
+        return [
+            WellbeingCheck.model_validate(
+                self._decrypt_json(payload, aad=_aad("wellbeing_checks", check_id))
+            )
+            for check_id, payload in rows
+        ]
 
     def forget_wellbeing_check(self, check_id: str) -> bool:
         with self.transaction(), self._connect() as database:
@@ -2753,6 +3729,7 @@ class MemoryStore:
             if deleted:
                 # A queued Telegram view may show this score.
                 self._discard_telegram_output()
+                self._schedule_vacuum()
         return bool(deleted)
 
     def load_secret(self, name: str) -> bytes | None:
@@ -2762,8 +3739,12 @@ class MemoryStore:
         self._write_state(f"secret:{name}", payload)
 
     def delete_secret(self, name: str) -> None:
-        with self._connect() as database:
-            database.execute("DELETE FROM state WHERE name = ?", (f"secret:{name}",))
+        with self.transaction(), self._connect() as database:
+            deleted = database.execute(
+                "DELETE FROM state WHERE name = ?", (f"secret:{name}",)
+            ).rowcount
+            if deleted:
+                self._schedule_vacuum()
 
     def delete_all(self) -> None:
         with self.transaction(), self._connect() as database:
@@ -2786,6 +3767,7 @@ class MemoryStore:
                 database.execute(f"DELETE FROM {table}")
             self._write_state("schema_version", SCHEMA_VERSION)
             self._write_state("telegram_output_epoch", str(epoch).encode())
+            self._schedule_vacuum()
         self._clear_caches()
 
     def _save_claim(self, item: MemoryItem) -> None:
@@ -2804,7 +3786,7 @@ class MemoryStore:
                     item.lifecycle.value,
                     item.first_seen_at,
                     item.last_seen_at,
-                    self._encrypt_model(item),
+                    self._encrypt_model(item, aad=_aad("memory_items", item.id)),
                 ),
             )
 
@@ -2814,7 +3796,12 @@ class MemoryStore:
                 "INSERT INTO interventions(id, state, updated_at, payload) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET state = excluded.state, "
                 "updated_at = excluded.updated_at, payload = excluded.payload",
-                (item.id, item.state.value, item.updated_at, self._encrypt_model(item)),
+                (
+                    item.id,
+                    item.state.value,
+                    item.updated_at,
+                    self._encrypt_model(item, aad=_aad("interventions", item.id)),
+                ),
             )
 
     def _save_process_preference(self, item: ProcessPreference) -> None:
@@ -2823,7 +3810,11 @@ class MemoryStore:
                 "INSERT INTO process_preferences(id, updated_at, payload) VALUES (?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, "
                 "payload = excluded.payload",
-                (item.id, item.updated_at, self._encrypt_model(item)),
+                (
+                    item.id,
+                    item.updated_at,
+                    self._encrypt_model(item, aad=_aad("process_preferences", item.id)),
+                ),
             )
 
     def _save_support_choice(self, item: SupportChoice) -> None:
@@ -2832,7 +3823,11 @@ class MemoryStore:
                 "INSERT INTO support_choices(id, updated_at, payload) VALUES (?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at, "
                 "payload = excluded.payload",
-                (item.id, item.updated_at, self._encrypt_model(item)),
+                (
+                    item.id,
+                    item.updated_at,
+                    self._encrypt_model(item, aad=_aad("support_choices", item.id)),
+                ),
             )
 
     def _get_claim(self, item_id: str) -> MemoryItem:
@@ -2842,7 +3837,7 @@ class MemoryStore:
             ).fetchone()
         if row is None:
             raise KeyError(f"Unknown claim: {item_id}")
-        return self._decrypt_model(row[0], MemoryItem)
+        return self._decrypt_model(row[0], MemoryItem, aad=_aad("memory_items", item_id))
 
     def _get_intervention(self, record_id: str) -> InterventionRecord:
         with self._connect() as database:
@@ -2851,7 +3846,7 @@ class MemoryStore:
             ).fetchone()
         if row is None:
             raise KeyError(f"Unknown intervention: {record_id}")
-        return self._decrypt_model(row[0], InterventionRecord)
+        return self._decrypt_model(row[0], InterventionRecord, aad=_aad("interventions", record_id))
 
     def _round_refs(self) -> list[_RoundRef]:
         """Every archived round in ID order, from plaintext columns only."""
@@ -2893,9 +3888,13 @@ class MemoryStore:
             for ref in batch:
                 if ref.id not in payloads:
                     continue
-                user = self._decrypt_json(payloads[ref.id]).get("content", "")
+                user = self._decrypt_json(
+                    payloads[ref.id], aad=_aad("messages", ref.id, "user")
+                ).get("content", "")
                 assistant = (
-                    self._decrypt_json(payloads[ref.reply_id]).get("content", "")
+                    self._decrypt_json(
+                        payloads[ref.reply_id], aad=_aad("messages", ref.reply_id, "assistant")
+                    ).get("content", "")
                     if ref.reply_id is not None and ref.reply_id in payloads
                     else ""
                 )
@@ -2936,6 +3935,8 @@ class MemoryStore:
         with self._cache_lock:
             self._vector_tables.clear()
             self._round_cache.clear()
+            self._round_token_index.clear()
+            self._query_vector_cache.clear()
 
     def _message_time(self, message_id: int) -> str | None:
         with self._connect() as database:
@@ -2993,12 +3994,23 @@ class MemoryStore:
     def _query_vector(self, query: str) -> np.ndarray | None:
         if not self._embedder or not self._embedding_model or not query.strip():
             return None
+        cache_key = (self._embedding_model, _normalized(query).casefold())
+        with self._cache_lock:
+            if cache_key in self._query_vector_cache:
+                self._query_vector_cache.move_to_end(cache_key)
+                return self._query_vector_cache[cache_key]
         try:
-            return _unit(self._embedder.embed_query_sync(query).embeddings[0])
+            vector = _unit(self._embedder.embed_query_sync(query).embeddings[0])
         except Exception as error:
             raise MemoryError(
                 "Semantic memory is unavailable. Run `filo setup` and try again."
             ) from error
+        with self._cache_lock:
+            self._query_vector_cache[cache_key] = vector
+            self._query_vector_cache.move_to_end(cache_key)
+            while len(self._query_vector_cache) > QUERY_VECTOR_CACHE_SIZE:
+                self._query_vector_cache.popitem(last=False)
+        return vector
 
     def _semantic_text_scores(
         self,
@@ -3059,12 +4071,16 @@ class MemoryStore:
                 for entity_id, content_hash, dimensions, payload in rows:
                     if expected[entity_id] != content_hash:
                         continue
-                    raw = self._decrypt(payload)
-                    # Packed little-endian float32; any other layout is rebuilt below.
-                    if len(raw) == dimensions * 4:
+                    raw = self._decrypt(payload, aad=_aad("semantic_index", entity_type, entity_id))
+                    # Packed little-endian float16 (filo-2) or legacy float32; any other layout
+                    # is rebuilt below.
+                    unit: np.ndarray | None = None
+                    if len(raw) == dimensions * 2:
+                        unit = _unit(np.frombuffer(raw, dtype="<f2").astype(np.float32))
+                    elif len(raw) == dimensions * 4:
                         unit = _unit(np.frombuffer(raw, dtype="<f4"))
-                        if unit is not None:
-                            batch_loaded[entity_id] = unit
+                    if unit is not None:
+                        batch_loaded[entity_id] = unit
                 # Straight into the matrix, so a cold start never holds the vectors twice.
                 self._put_vectors(table, expected, batch_loaded, capacity)
                 found.update(batch_loaded)
@@ -3075,10 +4091,10 @@ class MemoryStore:
                 result = embedder.embed_documents_sync([texts[item] for item in embed])
                 rows_to_write = []
                 for entity_id, vector in zip(embed, result.embeddings, strict=True):
-                    packed = np.asarray(vector, dtype="<f4")
-                    unit = _unit(packed)
+                    unit = _unit(vector)
                     if unit is None:
                         continue
+                    packed = unit.astype("<f2")
                     loaded[entity_id] = unit
                     rows_to_write.append(
                         (
@@ -3087,7 +4103,10 @@ class MemoryStore:
                             self._embedding_model,
                             expected[entity_id],
                             packed.size,
-                            self._cipher.encrypt(packed.tobytes()),
+                            self._encrypt(
+                                packed.tobytes(),
+                                aad=_aad("semantic_index", entity_type, entity_id),
+                            ),
                         )
                     )
                 if allow_index_write and rows_to_write:
@@ -3177,6 +4196,7 @@ class MemoryStore:
                 record.description = "Content removed by retention or selective deletion."
                 record.prediction = None
                 record.planned_for = None
+                record.if_then_plan = None
                 record.context = None
                 record.outcome = None
                 record.user_appraisal = None
@@ -3250,6 +4270,7 @@ class MemoryStore:
                 "description",
                 "prediction",
                 "planned_for",
+                "if_then_plan",
                 "context",
                 "outcome",
                 "user_appraisal",
@@ -3315,10 +4336,24 @@ class MemoryStore:
             if rendered_at_epoch is not None and rendered_at_epoch != self.telegram_output_epoch():
                 return False
             with self._connect() as database:
-                database.executemany(
-                    "INSERT INTO telegram_outbox(created_at, payload) VALUES (?, ?)",
-                    [(_iso(now), self._encrypt_model(item)) for item in deliveries],
-                )
+                timestamp = _iso(now)
+                for item in deliveries:
+                    cursor = database.execute(
+                        "INSERT INTO telegram_outbox(created_at, payload) VALUES (?, ?)",
+                        (timestamp, b""),
+                    )
+                    if cursor.lastrowid is None:
+                        raise RuntimeError(
+                            "SQLite did not return an ID for the queued Telegram reply."
+                        )
+                    entry_id = cursor.lastrowid
+                    database.execute(
+                        "UPDATE telegram_outbox SET payload = ? WHERE id = ?",
+                        (
+                            self._encrypt_model(item, aad=_aad("telegram_outbox", entry_id)),
+                            entry_id,
+                        ),
+                    )
             if update_offset is None and consent_version is None:
                 return True
             app = self.load_app_state()
@@ -3343,7 +4378,13 @@ class MemoryStore:
                 (after_id, -1 if limit is None else limit),
             ).fetchall()
         return [
-            (row[0], TelegramDelivery.model_validate_json(self._decrypt(row[1]))) for row in rows
+            (
+                row[0],
+                TelegramDelivery.model_validate_json(
+                    self._decrypt(row[1], aad=_aad("telegram_outbox", row[0]))
+                ),
+            )
+            for row in rows
         ]
 
     def remove_telegram_output(self, entry_id: int) -> None:
@@ -3384,15 +4425,55 @@ class MemoryStore:
 
     def _load_or_create_key(self) -> bytes:
         path = self.directory / "memory.key"
-        try:
-            key = path.read_bytes()
-        except FileNotFoundError:
+        for _ in range(20):
+            try:
+                key = path.read_bytes()
+                if key:
+                    restrict_owner_only(path)
+                    return key
+                # A racing process on a non-hardlink fallback may be mid-write; wait briefly.
+                time.sleep(0.01)
+                continue
+            except FileNotFoundError:
+                pass
             key = Fernet.generate_key()
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as key_file:
-                key_file.write(key)
-        os.chmod(path, 0o600)
-        return key
+            tmp_path: Path | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=self.directory,
+                    prefix=".memory.key.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    tmp_path = Path(handle.name)
+                    restrict_owner_only(tmp_path)
+                    handle.write(key)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                restrict_owner_only(tmp_path)
+                try:
+                    os.link(tmp_path, path)
+                except FileExistsError:
+                    continue
+                except OSError as error:
+                    if error.errno not in {errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.EACCES}:
+                        raise
+                    try:
+                        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    except FileExistsError:
+                        continue
+                    with os.fdopen(descriptor, "wb") as key_file:
+                        key_file.write(key)
+                        key_file.flush()
+                        os.fsync(key_file.fileno())
+                restrict_owner_only(path)
+                return key
+            finally:
+                if tmp_path is not None:
+                    with suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+        raise MemoryError("Could not initialize the local encryption key.")
 
     @property
     def _transaction(self) -> sqlite3.Connection | None:
@@ -3401,6 +4482,27 @@ class MemoryStore:
     @_transaction.setter
     def _transaction(self, database: sqlite3.Connection | None) -> None:
         self._local.transaction = database
+
+    def _schedule_vacuum(self) -> None:
+        if self._ephemeral:
+            return
+        if self._transaction is not None:
+            self._local.needs_vacuum = True
+        else:
+            self._vacuum()
+
+    def _vacuum(self) -> None:
+        if self._ephemeral or self._transaction is not None:
+            return
+        database = sqlite3.connect(
+            self.database_path, autocommit=True, timeout=BUSY_TIMEOUT_SECONDS
+        )
+        try:
+            database.execute("PRAGMA secure_delete = ON")
+            database.execute("VACUUM")
+        finally:
+            database.close()
+        restrict_owner_only(self.database_path)
 
     @contextmanager
     def transaction(self) -> Generator[None]:
@@ -3433,8 +4535,11 @@ class MemoryStore:
             self.database_path, autocommit=True, timeout=BUSY_TIMEOUT_SECONDS
         )
         self._transaction = database
+        self._local.needs_vacuum = False
+        needs_vacuum = False
         try:
             database.execute("PRAGMA foreign_keys = ON")
+            database.execute("PRAGMA secure_delete = ON")
             database.execute("BEGIN IMMEDIATE")
             try:
                 _require_current_generation(database)
@@ -3442,12 +4547,17 @@ class MemoryStore:
             except BaseException:
                 if database.in_transaction:
                     database.execute("ROLLBACK")
+                self._local.needs_vacuum = False
                 self._clear_caches()
                 raise
             database.execute("COMMIT")
+            needs_vacuum = bool(getattr(self._local, "needs_vacuum", False))
+            self._local.needs_vacuum = False
         finally:
             self._transaction = None
             database.close()
+        if needs_vacuum:
+            self._vacuum()
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
@@ -3472,6 +4582,7 @@ class MemoryStore:
         )
         # The pragma is a no-op inside a transaction, so it is set before leaving autocommit.
         database.execute("PRAGMA foreign_keys = ON")
+        database.execute("PRAGMA secure_delete = ON")
         # Checked before the deferred transaction starts, so an upgrade could in principle land
         # between this check and the first statement. Accepted: an upgrade from another release
         # while one connection opens is not a supported path, and transactions recheck it.
@@ -3486,7 +4597,7 @@ class MemoryStore:
     def _read_state(self, name: str) -> bytes | None:
         with self._connect() as database:
             row = database.execute("SELECT payload FROM state WHERE name = ?", (name,)).fetchone()
-        return None if row is None else self._decrypt(row[0])
+        return None if row is None else self._decrypt(row[0], aad=_aad("state", name))
 
     def _write_state(self, name: str, payload: bytes) -> None:
         with self._connect() as database:
@@ -3494,26 +4605,42 @@ class MemoryStore:
                 "INSERT INTO state(name, payload) VALUES (?, ?) "
                 "ON CONFLICT(name) DO UPDATE SET payload = excluded.payload, "
                 "updated_at = CURRENT_TIMESTAMP",
-                (name, self._cipher.encrypt(payload)),
+                (name, self._encrypt(payload, aad=_aad("state", name))),
             )
 
-    def _decrypt(self, payload: bytes) -> bytes:
+    def _encrypt(self, plaintext: bytes, *, aad: bytes) -> bytes:
+        nonce = os.urandom(AEAD_NONCE_BYTES)
+        return AEAD_VERSION + nonce + self._aead.encrypt(nonce, plaintext, aad)
+
+    def _decrypt(self, payload: bytes, *, aad: bytes) -> bytes:
+        if len(payload) < 1 + AEAD_NONCE_BYTES + AEAD_TAG_BYTES or payload[:1] != AEAD_VERSION:
+            raise MemoryError("The local key cannot decrypt this memory database.")
+        nonce = payload[1 : 1 + AEAD_NONCE_BYTES]
+        ciphertext = payload[1 + AEAD_NONCE_BYTES :]
         try:
-            return self._cipher.decrypt(payload)
+            return self._aead.decrypt(nonce, ciphertext, aad)
+        except InvalidTag as error:
+            raise MemoryError("The local key cannot decrypt this memory database.") from error
+
+    def _decrypt_v1(self, payload: bytes) -> bytes:
+        try:
+            return self._legacy_fernet.decrypt(payload)
         except InvalidToken as error:
             raise MemoryError("The local key cannot decrypt this memory database.") from error
 
-    def _encrypt_json(self, value: Any) -> bytes:
-        return self._cipher.encrypt(json.dumps(value, ensure_ascii=False).encode())
+    def _encrypt_json(self, value: Any, *, aad: bytes) -> bytes:
+        return self._encrypt(json.dumps(value, ensure_ascii=False).encode(), aad=aad)
 
-    def _decrypt_json(self, payload: bytes) -> dict[str, Any]:
-        return json.loads(self._decrypt(payload))
+    def _decrypt_json(self, payload: bytes, *, aad: bytes) -> dict[str, Any]:
+        return json.loads(self._decrypt(payload, aad=aad))
 
-    def _encrypt_model(self, value: BaseModel) -> bytes:
-        return self._cipher.encrypt(value.model_dump_json().encode())
+    def _encrypt_model(self, value: BaseModel, *, aad: bytes) -> bytes:
+        return self._encrypt(value.model_dump_json().encode(), aad=aad)
 
-    def _decrypt_model(self, payload: bytes, model: type[BaseModel]) -> Any:
-        return model.model_validate_json(self._decrypt(payload))
+    def _decrypt_model[ModelT: BaseModel](
+        self, payload: bytes, model: type[ModelT], *, aad: bytes
+    ) -> ModelT:
+        return model.model_validate_json(self._decrypt(payload, aad=aad))
 
 
 def _claim_allowed_in_formulation(item: MemoryItem, field_name: str) -> bool:
@@ -3552,19 +4679,319 @@ def _context_claim_score(item: ContextClaim) -> float:
 
 # Kana, CJK ideographs and Thai are written without spaces between words.
 _UNSPACED_SCRIPT = re.compile("[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0e7f]")
+# Compact bilingual EN/IT function-word stopwords: removes high-frequency glue words while
+# keeping short content nouns/entities such as "dad", "mom", "job", "age", "ore", "zio".
+_STOPWORDS = frozenset(
+    {
+        # English function words
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "but",
+        "if",
+        "in",
+        "on",
+        "at",
+        "to",
+        "of",
+        "by",
+        "as",
+        "for",
+        "from",
+        "with",
+        "into",
+        "onto",
+        "over",
+        "under",
+        "about",
+        "after",
+        "before",
+        "between",
+        "through",
+        "during",
+        "above",
+        "below",
+        "up",
+        "down",
+        "out",
+        "off",
+        "is",
+        "am",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "have",
+        "has",
+        "had",
+        "do",
+        "does",
+        "did",
+        "will",
+        "would",
+        "shall",
+        "should",
+        "can",
+        "could",
+        "may",
+        "might",
+        "must",
+        "not",
+        "no",
+        "nor",
+        "so",
+        "than",
+        "that",
+        "this",
+        "these",
+        "those",
+        "then",
+        "there",
+        "here",
+        "when",
+        "where",
+        "what",
+        "which",
+        "who",
+        "whom",
+        "whose",
+        "why",
+        "how",
+        "it",
+        "its",
+        "he",
+        "him",
+        "his",
+        "she",
+        "her",
+        "hers",
+        "they",
+        "them",
+        "their",
+        "theirs",
+        "we",
+        "us",
+        "our",
+        "ours",
+        "you",
+        "your",
+        "yours",
+        "me",
+        "my",
+        "mine",
+        "all",
+        "any",
+        "both",
+        "each",
+        "more",
+        "most",
+        "some",
+        "such",
+        "only",
+        "very",
+        "just",
+        "also",
+        "too",
+        "don",
+        "doesn",
+        "didn",
+        "won",
+        "wouldn",
+        "couldn",
+        "shouldn",
+        "isn",
+        "aren",
+        "wasn",
+        "weren",
+        "hasn",
+        "haven",
+        "hadn",
+        "ll",
+        "ve",
+        "re",
+        # Italian function words
+        "il",
+        "lo",
+        "la",
+        "gli",
+        "le",
+        "un",
+        "uno",
+        "una",
+        "di",
+        "del",
+        "dello",
+        "della",
+        "dei",
+        "degli",
+        "delle",
+        "al",
+        "allo",
+        "alla",
+        "ai",
+        "agli",
+        "alle",
+        "da",
+        "dal",
+        "dallo",
+        "dalla",
+        "dai",
+        "dagli",
+        "dalle",
+        "nel",
+        "nello",
+        "nella",
+        "nei",
+        "negli",
+        "nelle",
+        "con",
+        "su",
+        "sul",
+        "sullo",
+        "sulla",
+        "sui",
+        "sugli",
+        "sulle",
+        "per",
+        "tra",
+        "fra",
+        "ed",
+        "od",
+        "ma",
+        "però",
+        "se",
+        "che",
+        "chi",
+        "cui",
+        "come",
+        "dove",
+        "quando",
+        "quanto",
+        "quanti",
+        "quante",
+        "quale",
+        "quali",
+        "perché",
+        "perche",
+        "non",
+        "si",
+        "sì",
+        "ci",
+        "vi",
+        "ne",
+        "mi",
+        "ti",
+        "li",
+        "te",
+        "sé",
+        "io",
+        "tu",
+        "lui",
+        "lei",
+        "noi",
+        "voi",
+        "loro",
+        "mio",
+        "mia",
+        "miei",
+        "mie",
+        "tuo",
+        "tua",
+        "tuoi",
+        "tue",
+        "suo",
+        "sua",
+        "suoi",
+        "sue",
+        "nostro",
+        "nostra",
+        "vostro",
+        "vostra",
+        "questo",
+        "questa",
+        "questi",
+        "queste",
+        "quello",
+        "quella",
+        "quelli",
+        "quelle",
+        "quest",
+        "quell",
+        "sono",
+        "sei",
+        "siamo",
+        "siete",
+        "era",
+        "ero",
+        "erano",
+        "stato",
+        "stata",
+        "stati",
+        "state",
+        "ho",
+        "hai",
+        "ha",
+        "abbiamo",
+        "avete",
+        "hanno",
+        "avevo",
+        "aveva",
+        "essere",
+        "avere",
+        "più",
+        "piu",
+        "molto",
+        "poco",
+        "tutto",
+        "tutti",
+        "tutte",
+        "anche",
+        "ancora",
+        "già",
+        "gia",
+        "poi",
+        "qui",
+        "qua",
+        "lì",
+        "là",
+        "dell",
+        "nell",
+        "sull",
+        "dall",
+    }
+)
 
 
-def _tokens(text: str) -> set[str]:
-    normalized = text.casefold()
-    tokens = {token for token in re.findall(r"\w+", normalized) if len(token) >= 4}
+def _aad(table: str, pk: str | int, extra: str | None = None) -> bytes:
+    """Canonical Associated Authenticated Data binding ciphertext to its row, table, and role."""
+    if extra is not None:
+        return f"filo:v2:{table}:{pk}:{extra}".encode()
+    return f"filo:v2:{table}:{pk}".encode()
+
+
+def _token_list(text: str) -> list[str]:
+    normalized = _fold_apostrophes(text)
+    tokens = [
+        token
+        for token in re.findall(r"\w+", normalized)
+        if len(token) >= 2 and token not in _STOPWORDS
+    ]
     if _UNSPACED_SCRIPT.search(normalized):
         characters = "".join(
             character
             for character in normalized
             if unicodedata.category(character)[0] in {"L", "M", "N"}
         )
-        tokens.update(characters[index : index + 2] for index in range(max(0, len(characters) - 1)))
+        tokens.extend(characters[index : index + 2] for index in range(max(0, len(characters) - 1)))
     return tokens
+
+
+def _tokens(text: str) -> set[str]:
+    return set(_token_list(text))
 
 
 def _lexical_score(query: str, text: str) -> int:
@@ -3576,6 +5003,199 @@ def _hybrid_text_score(query: str, text: str, semantic_score: float | None) -> f
     if semantic_score is None:
         return lexical
     return (0.7 * max(0.0, semantic_score)) + (0.3 * lexical)
+
+
+def _bm25_scores[KeyT](
+    query: str, docs: dict[KeyT, list[str]]
+) -> tuple[dict[KeyT, float], dict[KeyT, set[str]], dict[str, int], int]:
+    """Compute Okapi BM25 scores over an in-memory candidate mapping."""
+    total_docs = len(docs)
+    query_tokens = _tokens(query)
+    if not total_docs or not query_tokens:
+        return {}, {}, {}, total_docs
+    tfs: dict[KeyT, Counter[str]] = {doc_id: Counter(tokens) for doc_id, tokens in docs.items()}
+    total_len = sum(len(tokens) for tokens in docs.values())
+    avgdl = (total_len / total_docs) if total_len else 1.0
+    if avgdl <= 0.0:
+        avgdl = 1.0
+    dfs: dict[str, int] = {}
+    for token in query_tokens:
+        df = sum(1 for counts in tfs.values() if token in counts)
+        if df:
+            dfs[token] = df
+    scores: dict[KeyT, float] = {}
+    matched: dict[KeyT, set[str]] = {}
+    for doc_id, counts in tfs.items():
+        dl = len(docs[doc_id])
+        score = 0.0
+        hit: set[str] = set()
+        for token, df in dfs.items():
+            tf = counts.get(token, 0)
+            if not tf:
+                continue
+            idf = math.log((total_docs - df + 0.5) / (df + 0.5) + 1.0)
+            denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avgdl))
+            score += idf * (tf * (BM25_K1 + 1.0)) / denom
+            hit.add(token)
+        if hit:
+            scores[doc_id] = score
+            matched[doc_id] = hit
+    return scores, matched, dfs, total_docs
+
+
+def _bm25_passes(
+    bm25: float,
+    matched_terms: set[str],
+    dfs: dict[str, int],
+    total_docs: int,
+    query_entities: set[str],
+) -> bool:
+    """Compound BM25 acceptance gate.
+
+    Requires at least two matched content terms above a corpus-calibrated BM25 floor, or a single
+    rare high-IDF entity match, preventing 1-word stopword/common-word flooding while preserving
+    exact proper-noun recall.
+    """
+    if bm25 <= 0.0 or not matched_terms or total_docs <= 0:
+        return False
+    if len(matched_terms) >= MIN_LEXICAL_OVERLAP:
+        threshold = min(BM25_MULTI_TERM_THRESHOLD, max(0.35, 0.55 * math.log(total_docs + 1.5)))
+        return bm25 >= threshold
+    # Single-term match: allow only a rare high-IDF entity (proper noun or rare distinctive token).
+    (token,) = tuple(matched_terms)
+    df = dfs.get(token, total_docs)
+    idf = math.log((total_docs - df + 0.5) / (df + 0.5) + 1.0)
+    if token in query_entities and df <= max(2, int(total_docs * 0.05)) and total_docs >= 2:
+        return True
+    return (
+        total_docs >= 5
+        and df <= max(2, int(total_docs * 0.05))
+        and idf >= BM25_RARE_ENTITY_IDF
+        and (len(token) >= 6 or any(ch.isdigit() for ch in token))
+        and bm25 >= BM25_RARE_ENTITY_IDF
+    )
+
+
+def _fuse_rrf[KeyT](
+    ids: Sequence[KeyT],
+    semantic_scores: dict[KeyT, float],
+    bm25_scores: dict[KeyT, float],
+    *,
+    bm25_eligible: set[KeyT] | None = None,
+    timestamps: dict[KeyT, str] | None = None,
+    now: datetime | None = None,
+) -> dict[KeyT, float]:
+    """Fuse dense and BM25 rankings with RRF (k=60) and a mild recency tie-breaker."""
+    if not ids:
+        return {}
+    dense_sorted = sorted(
+        (item for item in ids if semantic_scores.get(item, 0.0) > 0.0),
+        key=lambda item: semantic_scores[item],
+        reverse=True,
+    )
+    bm25_pool = [
+        item
+        for item in ids
+        if bm25_scores.get(item, 0.0) > 0.0 and (bm25_eligible is None or item in bm25_eligible)
+    ]
+    bm25_sorted = sorted(bm25_pool, key=lambda item: bm25_scores[item], reverse=True)
+    dense_rank = {item: rank for rank, item in enumerate(dense_sorted, start=1)}
+    bm25_rank = {item: rank for rank, item in enumerate(bm25_sorted, start=1)}
+    reference = now or _now()
+    fused: dict[KeyT, float] = {}
+    for item in ids:
+        score = 0.0
+        if item in dense_rank:
+            score += 1.0 / (RRF_K + dense_rank[item])
+        if item in bm25_rank:
+            score += 1.0 / (RRF_K + bm25_rank[item])
+        if timestamps and item in timestamps:
+            with suppress(ValueError):
+                moment = datetime.fromisoformat(timestamps[item])
+                if moment.tzinfo is None:
+                    moment = moment.replace(tzinfo=UTC)
+                age_days = max(0.0, (reference - moment).total_seconds() / 86_400.0)
+                score += 0.00015 / (1.0 + age_days / 30.0)
+        fused[item] = score
+    return fused
+
+
+def _parse_time_bound(value: str, *, end_of_day: bool) -> datetime:
+    cleaned = value.strip()
+    if len(cleaned) == 10 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
+        dt = datetime.fromisoformat(cleaned).replace(tzinfo=UTC)
+        if end_of_day:
+            return dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return dt
+    dt = datetime.fromisoformat(cleaned)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _in_time_range(
+    iso_timestamp: str, since_dt: datetime | None, until_dt: datetime | None
+) -> bool:
+    if since_dt is None and until_dt is None:
+        return True
+    dt = datetime.fromisoformat(iso_timestamp)
+    dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    if since_dt is not None and dt < since_dt:
+        return False
+    return not (until_dt is not None and dt > until_dt)
+
+
+def _time_range_overlaps(
+    start_iso: str,
+    end_iso: str,
+    since_dt: datetime | None,
+    until_dt: datetime | None,
+) -> bool:
+    if since_dt is None and until_dt is None:
+        return True
+    start = datetime.fromisoformat(start_iso)
+    end = datetime.fromisoformat(end_iso)
+    start = start.replace(tzinfo=UTC) if start.tzinfo is None else start.astimezone(UTC)
+    end = end.replace(tzinfo=UTC) if end.tzinfo is None else end.astimezone(UTC)
+    if since_dt is not None and end < since_dt:
+        return False
+    return not (until_dt is not None and start > until_dt)
+
+
+def _matches_topic_term(term: str, text: str) -> bool:
+    cleaned = _normalized(term)
+    if not cleaned or not text:
+        return False
+    pattern = rf"(?<!\w){re.escape(cleaned)}(?!\w)"
+    return bool(re.search(pattern, _normalized(text), flags=re.IGNORECASE))
+
+
+def _matches_any_term(terms: Sequence[str], text: str) -> bool:
+    return any(_matches_topic_term(term, text) for term in terms)
+
+
+def _intervention_text(item: InterventionRecord) -> str:
+    return " ".join(
+        value
+        for value in (
+            item.description,
+            item.prediction,
+            item.planned_for,
+            item.if_then_plan,
+            item.context,
+            item.outcome,
+            item.user_appraisal,
+            item.unwanted_effects,
+            item.follow_up_information,
+        )
+        if value
+    )
+
+
+def _support_text(item: SupportChoice) -> str:
+    return " ".join(value for value in (item.content, item.barrier, item.preference) if value)
+
+
+def _session_text(item: SessionRecord) -> str:
+    return " ".join([item.summary, *_reflection_values(item)])
 
 
 def _unit(vector: Any) -> np.ndarray | None:
@@ -3858,6 +5478,7 @@ def _context_session(session: SessionRecord, relevance: float | None) -> Context
         ended_at=session.ended_at,
         summary=session.summary,
         themes=session.themes,
+        meaningful_changes=session.meaningful_changes,
         outcomes=session.outcomes,
         unwanted_effects=session.unwanted_effects,
         process_feedback=session.process_feedback,
@@ -4093,3 +5714,158 @@ def _require_current_generation(database: sqlite3.Connection) -> None:
     (generation,) = database.execute("PRAGMA user_version").fetchone()
     if generation != SCHEMA_GENERATION:
         raise MemoryError("The data store was upgraded by a newer Filo. Restart this process.")
+
+
+def _migrate_v1_to_v2(store: MemoryStore, database: sqlite3.Connection) -> None:
+    """Upgrade a filo-1 Fernet store to filo-2 AES-256-GCM + HKDF + row AAD + float16 vectors."""
+    tables = {
+        row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    legacy_hmac = lambda text: hmac.new(  # noqa: E731
+        store._legacy_hash_key, text.encode(), hashlib.sha256
+    ).hexdigest()
+
+    if "state" in tables:
+        for name, payload in database.execute("SELECT name, payload FROM state").fetchall():
+            raw = store._decrypt_v1(payload)
+            database.execute(
+                "UPDATE state SET payload = ? WHERE name = ?",
+                (store._encrypt(raw, aad=_aad("state", name)), name),
+            )
+
+    sessions_by_id: dict[str, SessionRecord] = {}
+    if "sessions" in tables:
+        for session_id, payload in database.execute("SELECT id, payload FROM sessions").fetchall():
+            raw = store._decrypt_v1(payload)
+            sessions_by_id[session_id] = SessionRecord.model_validate_json(raw)
+            database.execute(
+                "UPDATE sessions SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("sessions", session_id)), session_id),
+            )
+
+    if "messages" in tables:
+        for message_id, role, payload in database.execute(
+            "SELECT id, role, payload FROM messages"
+        ).fetchall():
+            raw = store._decrypt_v1(payload)
+            database.execute(
+                "UPDATE messages SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("messages", message_id, role)), message_id),
+            )
+
+    claims_by_id: dict[str, MemoryItem] = {}
+    if "memory_items" in tables:
+        for item_id, payload in database.execute("SELECT id, payload FROM memory_items").fetchall():
+            raw = store._decrypt_v1(payload)
+            claims_by_id[item_id] = MemoryItem.model_validate_json(raw)
+            database.execute(
+                "UPDATE memory_items SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("memory_items", item_id)), item_id),
+            )
+
+    interventions_by_id: dict[str, InterventionRecord] = {}
+    if "interventions" in tables:
+        for record_id, payload in database.execute(
+            "SELECT id, payload FROM interventions"
+        ).fetchall():
+            raw = store._decrypt_v1(payload)
+            interventions_by_id[record_id] = InterventionRecord.model_validate_json(raw)
+            database.execute(
+                "UPDATE interventions SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("interventions", record_id)), record_id),
+            )
+
+    prefs_by_id: dict[str, ProcessPreference] = {}
+    if "process_preferences" in tables:
+        for pref_id, payload in database.execute(
+            "SELECT id, payload FROM process_preferences"
+        ).fetchall():
+            raw = store._decrypt_v1(payload)
+            prefs_by_id[pref_id] = ProcessPreference.model_validate_json(raw)
+            database.execute(
+                "UPDATE process_preferences SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("process_preferences", pref_id)), pref_id),
+            )
+
+    supports_by_id: dict[str, SupportChoice] = {}
+    if "support_choices" in tables:
+        for choice_id, payload in database.execute(
+            "SELECT id, payload FROM support_choices"
+        ).fetchall():
+            raw = store._decrypt_v1(payload)
+            supports_by_id[choice_id] = SupportChoice.model_validate_json(raw)
+            database.execute(
+                "UPDATE support_choices SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("support_choices", choice_id)), choice_id),
+            )
+
+    if "wellbeing_checks" in tables:
+        for check_id, payload in database.execute(
+            "SELECT id, payload FROM wellbeing_checks"
+        ).fetchall():
+            raw = store._decrypt_v1(payload)
+            database.execute(
+                "UPDATE wellbeing_checks SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("wellbeing_checks", check_id)), check_id),
+            )
+
+    if "telegram_outbox" in tables:
+        for entry_id, payload in database.execute(
+            "SELECT id, payload FROM telegram_outbox"
+        ).fetchall():
+            raw = store._decrypt_v1(payload)
+            database.execute(
+                "UPDATE telegram_outbox SET payload = ? WHERE id = ?",
+                (store._encrypt(raw, aad=_aad("telegram_outbox", entry_id)), entry_id),
+            )
+
+    if "semantic_index" in tables:
+        rows = database.execute(
+            "SELECT entity_type, entity_id, content_hash, dimensions, payload FROM semantic_index"
+        ).fetchall()
+        for entity_type, entity_id, content_hash, dimensions, payload in rows:
+            raw = store._decrypt_v1(payload)
+            unit: np.ndarray | None = None
+            if len(raw) == dimensions * 4:
+                unit = _unit(np.frombuffer(raw, dtype="<f4"))
+            elif len(raw) == dimensions * 2:
+                unit = _unit(np.frombuffer(raw, dtype="<f2").astype(np.float32))
+            new_hash: str | None = None
+            if unit is not None:
+                if entity_type == "round":
+                    new_hash = content_hash if content_hash.startswith("round:") else None
+                else:
+                    entity_text: str | None = None
+                    if entity_type == "claim" and entity_id in claims_by_id:
+                        claim = claims_by_id[entity_id]
+                        entity_text = " ".join([claim.content, *claim.aliases])
+                    elif entity_type == "session" and entity_id in sessions_by_id:
+                        entity_text = _session_text(sessions_by_id[entity_id])
+                    elif entity_type == "intervention" and entity_id in interventions_by_id:
+                        entity_text = _intervention_text(interventions_by_id[entity_id])
+                    elif entity_type == "preference" and entity_id in prefs_by_id:
+                        entity_text = prefs_by_id[entity_id].content
+                    elif entity_type == "support" and entity_id in supports_by_id:
+                        entity_text = _support_text(supports_by_id[entity_id])
+                    if entity_text is not None and legacy_hmac(entity_text) == content_hash:
+                        new_hash = store._content_hash(entity_text)
+            if unit is None or new_hash is None:
+                database.execute(
+                    "DELETE FROM semantic_index WHERE entity_type = ? AND entity_id = ?",
+                    (entity_type, entity_id),
+                )
+                continue
+            packed = unit.astype("<f2").tobytes()
+            database.execute(
+                "UPDATE semantic_index SET content_hash = ?, payload = ? "
+                "WHERE entity_type = ? AND entity_id = ?",
+                (
+                    new_hash,
+                    store._encrypt(packed, aad=_aad("semantic_index", entity_type, entity_id)),
+                    entity_type,
+                    entity_id,
+                ),
+            )
+
+
+MIGRATIONS[1] = _migrate_v1_to_v2

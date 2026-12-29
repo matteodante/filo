@@ -30,6 +30,7 @@ class RecapSession(BaseModel):
     started_at: str
     summary: str
     themes: list[str]
+    meaningful_changes: list[str] = Field(default_factory=list)
 
 
 class RecapTheme(BaseModel):
@@ -42,6 +43,7 @@ class RecapExperiment(BaseModel):
     description: str
     state: InterventionState
     planned_for: str | None
+    if_then_plan: str | None = None
     prediction: str | None
     outcome: str | None
     user_appraisal: str | None
@@ -95,7 +97,8 @@ def build_recap(
     sessions = [
         item
         for item in store.list_sessions()
-        if (item.ended_at or item.last_activity_at) >= since and (item.summary or item.themes)
+        if (item.ended_at or item.last_activity_at) >= since
+        and (item.summary or item.themes or item.meaningful_changes)
     ]
     sessions.sort(key=lambda item: item.started_at)
     theme_sessions: dict[str, list[str]] = {}
@@ -122,7 +125,11 @@ def build_recap(
         since=since,
         sessions=[
             RecapSession(
-                id=item.id, started_at=item.started_at, summary=item.summary, themes=item.themes
+                id=item.id,
+                started_at=item.started_at,
+                summary=item.summary,
+                themes=item.themes,
+                meaningful_changes=item.meaningful_changes,
             )
             for item in sessions[-MAX_ITEMS:]
         ],
@@ -192,15 +199,25 @@ def render_recap(recap: Recap) -> str:
     if recap.sessions:
         lines.append("\nSessions")
         lines += [
-            f"• {item.started_at[:10]} · {item.id}: {item.summary or ', '.join(item.themes)}"
+            f"• {item.started_at[:10]} · {item.id}: "
+            f"{item.summary or ', '.join(item.themes or item.meaningful_changes)}"
             for item in recap.sessions
         ]
+    shifts = [
+        (item.started_at[:10], item.id, change)
+        for item in recap.sessions
+        for change in item.meaningful_changes
+    ]
+    if shifts:
+        lines.append("\nWhat shifted")
+        lines += [f"• {date} · {session_id}: {change}" for date, session_id, change in shifts]
     if recap.experiments:
         lines.append("\nWhat you tried")
         for item in recap.experiments:
             details = [f"• {item.id} · {item.state.value}: {item.description}"]
             for label, value in (
                 ("planned for", item.planned_for),
+                ("if-then plan", item.if_then_plan),
                 ("expected", item.prediction),
                 ("outcome", item.outcome),
                 ("your view", item.user_appraisal),

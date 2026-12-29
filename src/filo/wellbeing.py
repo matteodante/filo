@@ -14,6 +14,8 @@ from filo.memory import MemoryStore, WellbeingCheck
 
 OFFER_INTERVAL = timedelta(days=14)
 TREND_LENGTH = 6
+_ITEM_LABELS_EN = ("mood", "calm", "energy", "rested", "interest")
+_ITEM_LABELS_IT = ("umore", "calma", "energia", "riposo", "interesse")
 
 # The World Health Organization-Five Well-Being Index (WHO-5). Geneva: World Health Organization;
 # 2024. License: CC BY-NC-SA 3.0 IGO.
@@ -73,6 +75,7 @@ _TEXT = {
         "turned_off": "Wellbeing reminders are off. Your past checks are kept.",
         "recorded": "Recorded: {raw}/25, or {percentage} out of 100.",
         "trend": "Your recent checks (0 to 100, higher means better well-being):",
+        "item_shifts": "Item shifts since previous check: {shifts}",
         "none": "No checks recorded yet.",
         "invalid": "Send five whole numbers from 0 to 5, one per statement, e.g. "
         "/wellbeing 3 4 2 3 4",
@@ -100,6 +103,7 @@ _TEXT = {
         "turned_off": "Promemoria spenti. I controlli già registrati restano.",
         "recorded": "Registrato: {raw}/25, cioè {percentage} su 100.",
         "trend": "I tuoi ultimi controlli (da 0 a 100, più alto vuol dire più benessere):",
+        "item_shifts": "Variazioni per voce dal controllo precedente: {shifts}",
         "none": "Nessun controllo registrato finora.",
         "invalid": "Invia cinque numeri interi da 0 a 5, uno per affermazione, per esempio "
         "/wellbeing 3 4 2 3 4",
@@ -133,7 +137,8 @@ def parse_answers(argument: str) -> list[int] | None:
 
 
 def trend_lines(checks: list[WellbeingCheck], locale: str) -> list[str]:
-    text = _TEXT[_language(locale)]
+    language = _language(locale)
+    text = _TEXT[language]
     if not checks:
         return [text["none"]]
     lines = [text["trend"]]
@@ -143,6 +148,19 @@ def trend_lines(checks: list[WellbeingCheck], locale: str) -> list[str]:
         change = f" ({check.percentage - previous.percentage:+d})" if previous is not None else ""
         lines.append(f"• {check.created_at[:10]} · {check.id}: {check.percentage}{change}")
         previous = check
+    if len(checks) >= 2:
+        labels = _ITEM_LABELS_IT if language == "it" else _ITEM_LABELS_EN
+        shifts = [
+            (index, labels[index], current - prior)
+            for index, (prior, current) in enumerate(
+                zip(checks[-2].answers, checks[-1].answers, strict=True)
+            )
+            if abs(current - prior) >= 2
+        ]
+        if shifts:
+            shifts.sort(key=lambda item: (-abs(item[2]), item[0]))
+            formatted = ", ".join(f"{label} {delta:+d}" for _, label, delta in shifts)
+            lines.append(text["item_shifts"].format(shifts=formatted))
     return lines
 
 

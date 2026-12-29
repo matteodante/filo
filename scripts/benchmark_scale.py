@@ -26,8 +26,11 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from huggingface_hub import snapshot_download
+from pydantic_ai import Embedder
+
 from filo.chat import MAX_CONTEXT_CHARS, _bounded_context_json
-from filo.cli import DEFAULT_EMBEDDING_MODEL, _default_embedder
+from filo.cli import DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_REPO, _default_embedder
 from filo.memory import MemoryKind, MemoryStore, UserReport
 
 START = datetime(2023, 10, 1, 19, tzinfo=UTC)
@@ -165,16 +168,41 @@ def _size(directory: Path) -> float:
     return sum(path.stat().st_size for path in directory.glob("filo.db*")) / 1e6
 
 
+def _resolve_embedder(model_name: str) -> tuple[str, Embedder]:
+    if model_name in {DEFAULT_EMBEDDING_REPO, DEFAULT_EMBEDDING_MODEL}:
+        return DEFAULT_EMBEDDING_MODEL, _default_embedder(local_files_only=True)
+    if model_name.startswith("ollama:"):
+        return model_name, Embedder(model_name)
+    repo = model_name.removeprefix("sentence-transformers:")
+    if "@" in repo:
+        repo_id, revision = repo.split("@", 1)
+        path = snapshot_download(repo_id, revision=revision, local_files_only=True)
+    else:
+        path = snapshot_download(repo, local_files_only=True)
+    label = (
+        model_name
+        if model_name.startswith("sentence-transformers:")
+        else f"sentence-transformers:{model_name}"
+    )
+    return label, Embedder(f"sentence-transformers:{path}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sessions", type=int, default=150)
     parser.add_argument("--rounds", type=int, default=30, help="mean rounds per session")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument(
+        "--embedding-model",
+        default=DEFAULT_EMBEDDING_REPO,
+        help=f"Local embedding model repo or spec (default: {DEFAULT_EMBEDDING_REPO})",
+    )
     args = parser.parse_args()
     rng = random.Random(args.seed)
 
     started = time.perf_counter()
-    embedder = _default_embedder(local_files_only=True)
+    embedding_model, embedder = _resolve_embedder(args.embedding_model)
+    print(f"embedding model: {embedding_model}")
     embedder.embed_query_sync("load the model")
     print(f"model load and first embedding: {time.perf_counter() - started:.1f}s")
     timings = []
@@ -187,7 +215,7 @@ def main() -> None:
     checkpoints = sorted({max(1, args.sessions // 15), args.sessions // 3, args.sessions})
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
-        store = MemoryStore(path, embedding_model=DEFAULT_EMBEDDING_MODEL, embedder=embedder)
+        store = MemoryStore(path, embedding_model=embedding_model, embedder=embedder)
         written = rounds = 0
         print(
             "\nsessions rounds claims | write s | index s rounds/s | db MB | open ms | "
@@ -207,9 +235,7 @@ def main() -> None:
             opens = []
             for _ in range(3):
                 started = time.perf_counter()
-                store = MemoryStore(
-                    path, embedding_model=DEFAULT_EMBEDDING_MODEL, embedder=embedder
-                )
+                store = MemoryStore(path, embedding_model=embedding_model, embedder=embedder)
                 opens.append(time.perf_counter() - started)
             cold, _payload, _context = envelope(store, QUERIES[0], now)
             warm = []

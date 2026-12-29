@@ -31,6 +31,8 @@ from filo.memory import (
     TimeExpression,
     TimePrecision,
     UserReport,
+    _aad,
+    _tokens,
     time_expression_problem,
 )
 from filo.protocol import ProtocolPack
@@ -181,16 +183,21 @@ def test_query_is_embedded_once_and_vectors_are_packed_and_cached(tmp_path) -> N
     store.retrieve_case_context("my night was bad")
     assert len(embedder.queries) == 1
     indexed = embedder.documents
+    # Repeated identical query hits the in-process query-vector LRU cache.
     store.retrieve_case_context("my night was bad")
+    assert len(embedder.queries) == 1
     assert embedder.documents == indexed
-    # A fresh process rebuilds its cache from the packed float32 index, not the embedder.
+    # A fresh process rebuilds its cache from the packed float16 index, not the embedder.
     rebuilt = _store(tmp_path, embedder)
     rebuilt.retrieve_case_context("my night was bad")
     assert embedder.documents == indexed
     with store._connect() as database:
-        rows = database.execute("SELECT dimensions, payload FROM semantic_index").fetchall()
-    for dimensions, payload in rows:
-        assert len(store._decrypt(payload)) == dimensions * 4
+        rows = database.execute(
+            "SELECT entity_type, entity_id, dimensions, payload FROM semantic_index"
+        ).fetchall()
+    for entity_type, entity_id, dimensions, payload in rows:
+        raw = store._decrypt(payload, aad=_aad("semantic_index", entity_type, entity_id))
+        assert len(raw) == dimensions * 2
 
 
 def test_an_unpacked_legacy_vector_is_rebuilt(tmp_path) -> None:
@@ -199,9 +206,19 @@ def test_an_unpacked_legacy_vector_is_rebuilt(tmp_path) -> None:
     store.save_turn(store.start_session(), "I sleep badly at night", "Since when?", [])
     store.retrieve_case_context("night")
     with store._connect() as database:
+        entity_type, entity_id = database.execute(
+            "SELECT entity_type, entity_id FROM semantic_index"
+        ).fetchone()
         database.execute(
-            "UPDATE semantic_index SET payload = ?",
-            (store._encrypt_json({"vector": [0.0, 1.0, 0.0, 0.0]}),),
+            "UPDATE semantic_index SET payload = ? WHERE entity_type = ? AND entity_id = ?",
+            (
+                store._encrypt_json(
+                    {"vector": [0.0, 1.0, 0.0, 0.0]},
+                    aad=_aad("semantic_index", entity_type, entity_id),
+                ),
+                entity_type,
+                entity_id,
+            ),
         )
     before = embedder.documents
     assert _store(tmp_path, embedder).retrieve_case_context("night").relevant_excerpts
@@ -987,3 +1004,338 @@ def test_rounds_use_their_own_lower_semantic_floor() -> None:
     assert MIN_ROUND_RELEVANCE < MIN_SEMANTIC_RELEVANCE
     assert not _is_relevant(0, 0.37)
     assert _is_relevant(0, 0.37, MIN_ROUND_RELEVANCE)
+
+
+def test_float16_and_legacy_float32_vectors_coexist_accurately(tmp_path) -> None:
+    import numpy as np
+
+    class UnitEmbedder:
+        def __init__(self) -> None:
+            self.documents = 0
+
+        def embed_documents_sync(self, docs: list[str]) -> SimpleNamespace:
+            self.documents += len(docs)
+            return SimpleNamespace(embeddings=[[0.6, 0.8, 0.0, 0.0] for _ in docs])
+
+        def embed_query_sync(self, _query: str) -> SimpleNamespace:
+            return SimpleNamespace(embeddings=[[0.6, 0.8, 0.0, 0.0]])
+
+    embedder = UnitEmbedder()
+    store = _store(tmp_path, embedder)
+    session = store.start_session()
+    r1 = store.save_turn(session, "Alpha sleep routine note", "Ok.", [])
+    r2 = store.save_turn(session, "Beta sleep routine note", "Ok.", [])
+    store.retrieve_case_context("sleep routine")
+    assert embedder.documents == 2
+
+    # Rewrite r1 as legacy packed float32 (<f4) under valid filo-2 AAD; keep r2 as float16 (<f2).
+    f32_bytes = np.asarray([0.6, 0.8, 0.0, 0.0], dtype="<f4").tobytes()
+    with store._connect() as database:
+        database.execute(
+            "UPDATE semantic_index SET payload = ? WHERE entity_type = 'round' AND entity_id = ?",
+            (store._encrypt(f32_bytes, aad=_aad("semantic_index", "round", str(r1))), str(r1)),
+        )
+
+    reopened = _store(tmp_path, embedder)
+    context = reopened.retrieve_case_context("sleep routine")
+    assert embedder.documents == 2  # both decoded cleanly without re-embedding
+    by_id = {item.message_id: item.semantic_relevance for item in context.relevant_excerpts}
+    assert by_id[r1] is not None and by_id[r2] is not None
+    assert abs(by_id[r1] - by_id[r2]) < 1e-3
+
+
+def test_query_vector_lru_cache_evicts_after_32_entries(tmp_path) -> None:
+    embedder = CountingEmbedder()
+    store = _store(tmp_path, embedder)
+    store.retrieve_case_context("  Sleep  TONIGHT ")
+    store.retrieve_case_context("sleep tonight")
+    assert len(embedder.queries) == 1
+    for index in range(32):
+        store.retrieve_case_context(f"distinct query {index}")
+    assert len(embedder.queries) == 33
+    # The very first entry was evicted when the 33rd unique query entered the 32-entry LRU.
+    store.retrieve_case_context("sleep tonight")
+    assert len(embedder.queries) == 34
+    store.close()
+    assert len(store._query_vector_cache) == 0
+
+
+def test_bm25_keeps_short_content_words_stops_claim_flooding_and_abstains(tmp_path) -> None:
+    assert {"dad", "mom", "job", "age", "ore", "zio"} <= _tokens(
+        "My dad and mom talked about his job, age, ore, and zio with that sono della"
+    )
+    assert not ({"with", "that", "sono", "della"} & _tokens("with that sono della"))
+
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    topics = (
+        "spreadsheets",
+        "commute",
+        "deadlines",
+        "emails",
+        "meetings",
+        "reviews",
+        "budget",
+        "schedule",
+        "slides",
+        "reports",
+        "handover",
+        "planning",
+        "invoices",
+        "tickets",
+        "onboarding",
+        "notes",
+        "sprint",
+        "feedback",
+        "clients",
+        "projects",
+    )
+    for topic in topics:
+        text = f"Everyday work pressure around {topic} drains energy"
+        mid = store.save_turn(session, text, "Noted.", [])
+        store.add_user_reports(
+            [UserReport(kind=MemoryKind.PATTERN, content=text, evidence_quote=text)], mid, text
+        )
+    rare_text = "Calogero promised to return the studio keys"
+    rare_id = store.save_turn(session, rare_text, "Noted.", [])
+    rare_claim = store.add_user_reports(
+        [UserReport(kind=MemoryKind.PATTERN, content=rare_text, evidence_quote=rare_text)],
+        rare_id,
+        rare_text,
+    )[0]
+
+    # Single common word + stopwords must NOT flood the envelope with all 20 claims.
+    common_ctx = store.retrieve_case_context("something with that work")
+    assert common_ctx.user_reports == []
+
+    # Rare proper noun single-entity query MUST still surface the exact match.
+    rare_ctx = store.retrieve_case_context("What about Calogero?")
+    assert [item.id for item in rare_ctx.user_reports] == [rare_claim.id]
+
+    # Off-topic / false-premise query abstains completely.
+    off_topic = store.retrieve_case_context("astronaut submarine volcano")
+    assert off_topic.user_reports == []
+    assert off_topic.relevant_excerpts == []
+
+
+def test_in_ram_bm25_finds_rare_entity_beyond_200_rounds(tmp_path) -> None:
+    store = MemoryStore(tmp_path)
+    start = datetime(2025, 1, 1, 10, tzinfo=UTC)
+    session = store.start_session(start)
+    with store.transaction():
+        target_id = store.save_turn(
+            session,
+            "I drafted the lettera di dimissioni for Fernhill",
+            "How did that feel?",
+            [],
+            start,
+        )
+        for index in range(250):
+            store.save_turn(
+                session,
+                f"ordinary quiet afternoon walk {index}",
+                "Sounds calm.",
+                [],
+                start + timedelta(minutes=index + 1),
+            )
+    context = store.retrieve_case_context("lettera di dimissioni Fernhill")
+    assert context.relevant_excerpts
+    assert context.relevant_excerpts[0].message_id == target_id
+    # Confirm no plaintext token table was persisted to SQLite.
+    assert b"Fernhill" not in store.database_path.read_bytes()
+
+
+def test_mmr_and_soft_per_session_cap_spread_excerpts_across_sessions(tmp_path) -> None:
+    store = _store(tmp_path)
+    start = datetime(2025, 6, 1, 9, tzinfo=UTC)
+    verbose = store.start_session(start)
+    for index in range(8):
+        store.save_turn(
+            verbose,
+            f"Verbose phone call worry number {index} with my manager",
+            "Tell me more.",
+            [],
+            start + timedelta(minutes=index),
+        )
+    store.close_session(
+        verbose, summary="Verbose session on phone calls.", themes=["phone calls"], now=start
+    )
+
+    other_ids: list[str] = []
+    for s_idx in range(1, 7):
+        when = start + timedelta(days=s_idx * 5)
+        sess = store.start_session(when)
+        store.save_turn(
+            sess,
+            f"Another phone call milestone {s_idx} at work",
+            "Noted.",
+            [],
+            when,
+        )
+        store.close_session(
+            sess,
+            summary=f"Session {s_idx} about phone call progress.",
+            themes=["phone calls"],
+            now=when + timedelta(minutes=10),
+        )
+        other_ids.append(sess.id)
+
+    # Latest unrelated session so all 7 phone-call sessions are eligible in relevant_sessions.
+    tail_time = start + timedelta(days=45)
+    tail = store.start_session(tail_time)
+    store.save_turn(tail, "Baked sourdough bread", "Nice.", [], tail_time)
+    store.close_session(tail, summary="Baked bread.", now=tail_time)
+
+    ctx = store.retrieve_case_context("phone call manager", now=start + timedelta(days=50))
+    assert len(ctx.relevant_excerpts) == 8
+    assert len(ctx.relevant_sessions) == 5
+    # Soft per-session cap keeps the verbose session to at most 2 slots while other sessions exist.
+    verbose_quotes = [
+        item for item in ctx.relevant_excerpts if item.quote.startswith("Verbose phone call")
+    ]
+    assert len(verbose_quotes) <= 2
+
+    broad_ctx = store.retrieve_case_context(
+        "phone call manager", broad=True, now=start + timedelta(days=50)
+    )
+    assert len(broad_ctx.relevant_excerpts) == 12
+    assert len(broad_ctx.relevant_sessions) == 7  # all 7 phone-call sessions (up to 8)
+
+
+def test_retrieve_case_context_temporal_bounds_and_session_drilldown(tmp_path) -> None:
+    store = _store(tmp_path)
+    jan_time = datetime(2026, 1, 15, 10, tzinfo=UTC)
+    may_time = datetime(2026, 5, 15, 10, tzinfo=UTC)
+    sep_time = datetime(2026, 9, 15, 10, tzinfo=UTC)
+
+    jan = store.start_session(jan_time)
+    jan_r1 = store.save_turn(
+        jan, "January snowstorm delayed the bus", "Rough commute.", [], jan_time
+    )
+    jan_r2 = store.save_turn(
+        jan,
+        "January secret boat crash with my brother at the lake",
+        "Scary.",
+        [],
+        jan_time + timedelta(minutes=5),
+    )
+    store.close_session(jan, summary="January commute and trip.", now=jan_time + timedelta(hours=1))
+
+    may = store.start_session(may_time)
+    may_r1 = store.save_turn(may, "May garden project started well", "Nice.", [], may_time)
+    store.close_session(may, summary="May garden work.", now=may_time + timedelta(hours=1))
+
+    sep = store.start_session(sep_time)
+    store.save_turn(sep, "September autumn leaves", "Pretty.", [], sep_time)
+    store.close_session(sep, summary="September autumn.", now=sep_time + timedelta(hours=1))
+
+    may_ctx = store.retrieve_case_context(
+        "what happened in May",
+        since="2026-05-01",
+        until="2026-05-31",
+        now=sep_time + timedelta(days=1),
+    )
+    assert [item.message_id for item in may_ctx.relevant_excerpts] == [may_r1]
+    assert [item.id for item in may_ctx.relevant_sessions] == [may.id]
+
+    # Forget jan_r2, then drill into jan by session_id: only non-excluded jan_r1 returns.
+    req_sess = store.start_session(sep_time + timedelta(days=2))
+    req_id = store.save_turn(
+        req_sess, "Please forget the boat crash", "Done.", [], sep_time + timedelta(days=2)
+    )
+    store.forget_content(
+        ["secret boat crash with my brother"],
+        "Please forget",
+        req_id,
+        "Please forget the boat crash",
+        round_ids=[jan_r2],
+    )
+    drill = store.retrieve_case_context("january", session_id=jan.id)
+    assert [item.message_id for item in drill.relevant_excerpts] == [jan_r1]
+
+
+def test_forget_content_v2_topic_terms_preview_and_semantic_anchor_suppression(tmp_path) -> None:
+    class SynonymEmbedder:
+        """Maps 'gravidanza' and 'incinta' onto the same axis (0 lexical overlap, cosine=1.0)."""
+
+        def _vec(self, text: str) -> list[float]:
+            folded = text.casefold()
+            if any(word in folded for word in ("gravidanza", "incinta", "aspetta un bambino")):
+                return [1.0, 0.0, 0.0, 0.0]
+            if "imogen" in folded:
+                return [0.0, 1.0, 0.0, 0.0]
+            return [0.0, 0.0, 1.0, 0.0]
+
+        def embed_documents_sync(self, docs: list[str]) -> SimpleNamespace:
+            return SimpleNamespace(embeddings=[self._vec(doc) for doc in docs])
+
+        def embed_query_sync(self, query: str) -> SimpleNamespace:
+            return SimpleNamespace(embeddings=[self._vec(query)])
+
+    store = _store(tmp_path, SynonymEmbedder())
+    t0 = datetime(2026, 3, 1, 10, tzinfo=UTC)
+
+    # Multi-session entity ("Imogen") + synonym story ("incinta") + unrelated story.
+    s1 = store.start_session(t0)
+    store.save_turn(
+        s1, "Imogen works in commercial property law and earns more", "I hear that.", [], t0
+    )
+    store.save_turn(
+        s1,
+        "Mia sorella mi ha detto che era incinta ieri",
+        "Come hai reagito?",
+        [],
+        t0 + timedelta(minutes=5),
+    )
+    store.close_session(
+        s1, summary="Spoke about Imogen and family news.", now=t0 + timedelta(hours=1)
+    )
+
+    s2 = store.start_session(t0 + timedelta(days=10))
+    store.save_turn(
+        s2,
+        "Imogen brought a cake to the coast trip",
+        "Sounds memorable.",
+        [],
+        t0 + timedelta(days=10),
+    )
+    store.save_turn(
+        s2,
+        "I enjoyed painting watercolors on Sunday",
+        "Nice.",
+        [],
+        t0 + timedelta(days=10, minutes=5),
+    )
+    store.close_session(
+        s2, summary="Coast trip with Imogen and painting.", now=t0 + timedelta(days=10, hours=1)
+    )
+
+    # Preview without mutating.
+    preview = store.preview_forget_matches(topic_terms=["Imogen"])
+    assert preview["matching_rounds"] == 2
+    assert preview["matching_sessions"] == 2
+    assert "imogen" in _visible(store, "Imogen")
+
+    # Forget Imogen by topic_term across all sessions.
+    s3 = store.start_session(t0 + timedelta(days=20))
+    req1 = "Please forget everything about Imogen"
+    req1_id = store.save_turn(s3, req1, "Done.", [], t0 + timedelta(days=20))
+    result1 = store.forget_content([], "Please forget", req1_id, req1, topic_terms=["Imogen"])
+    assert result1["matching_rounds"] == 3  # both Imogen rounds + request round
+    assert "imogen" not in _visible(store, "Imogen commercial property law")
+    assert "imogen" not in _visible(store, "coast trip cake")
+
+    # Synonym forget: user asks to forget "gravidanza" while S1 used "incinta" (0 lexical overlap).
+    req2 = "Per favore dimentica quello che ho detto sulla gravidanza"
+    req2_id = store.save_turn(s3, req2, "Fatto.", [], t0 + timedelta(days=20, minutes=5))
+    store.forget_content([], "Per favore dimentica", req2_id, req2, topic_terms=["gravidanza"])
+    assert "incinta" not in _visible(store, "mia sorella incinta gravidanza")
+
+    # Unrelated topic ("watercolors") remains untouched and retrievable.
+    assert "watercolors" in _visible(store, "painting watercolors Sunday")
+
+    # delete_all wipes encrypted forgotten_topics tombstones completely.
+    assert store._load_forgotten_topics().terms
+    store.delete_all()
+    assert store._load_forgotten_topics().terms == []
+    assert store._load_forgotten_topics().anchors == {}
