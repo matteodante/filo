@@ -79,12 +79,18 @@ semantically calls `load_skill`; no skill is also valid. At most one skill and o
 intervention approach are used per turn. There is no keyword router, process classifier, state
 machine, or stored chain-of-thought.
 
-The experimental behavior pack in `protocols/transdiagnostic/` has a short root protocol and eleven
-skills (emotion, help and direction, formulation, repair, review and follow-up, thinking,
-self-criticism, flexibility, a small behavioral step, practical problems, and support/closure). The
-agent offers one owned observation when it has enough material, suggests one small step when change
-is wanted, follows up on what was tried, asks what ambiguous wording means before giving emergency
-resources, and in long sessions mentions from time to time that it is an AI.
+The experimental behavior pack in `protocols/transdiagnostic/` has a short root protocol and
+thirteen skills (emotion, help and direction, formulation, repair including withdrawal ruptures,
+review and follow-up, thinking, self-criticism, flexibility, a small behavioral step with an
+obstacle and if-then fallback, practical problems, exploring ambivalence, clarifying a relationship,
+and support/closure). The agent offers one owned observation when it has enough material, suggests
+one small concrete step when change is wanted, follows up on what was tried, asks what ambiguous
+wording means before giving emergency resources, responds to unverifiable premises without feeding
+them, and in long sessions mentions from time to time that it is an AI.
+
+Where supported, Filo uses prompt prefix caching (PydanticAI `Caching()` and in-flight `CachePoint`
+markers, plus Codex session `conversation_id` affinity) to cut latency and repeated input-token
+cost. `CachePoint` markers are never written to SQLite.
 
 The agent may call tools repeatedly to refine retrieval or stage distinct evidence-supported
 changes. Integrity is enforced over the whole staged turn—two new user reports, one new hypothesis,
@@ -98,17 +104,21 @@ the moment.
 
 ## Memory
 
-Encrypted local state includes transcripts, successful model history, sessions, claims, case
-formulation, conversational preferences, intervention outcomes and unwanted effects, support
-choices, and a derived semantic index.
+Local state in `filo-2` is stored in encrypted SQLite using `AES-256-GCM` AEAD with `HKDF-SHA256`
+domain-separated subkeys and per-row, table, and role AAD binding, owner-only permissions (POSIX
+`0600`/`0700` and Windows protected NTFS owner-only DACLs), `PRAGMA secure_delete = ON`, and
+post-deletion `VACUUM`. It includes transcripts, successful model history, sessions, claims, case
+formulation, conversational preferences, intervention outcomes, coping plans, and unwanted effects,
+support choices, encrypted forgotten-topic tombstones, and a derived semantic index.
 
 - `origin` distinguishes `user_statement` from `agent_hypothesis`.
 - `fit` independently records `fits`, `partly_fits`, `does_not_fit`, `unsure`, or an unreviewed
   state.
 - `lifecycle` independently records `active`, `superseded`, or `archived`.
 - Concrete details of your life are not extracted into claims: they stay in the encrypted
-  conversation archive, where retrieval finds them. Claims are kept only for recurring patterns and
-  stated preferences worth revisiting, plus hypotheses, interventions, and support choices.
+  conversation archive, where retrieval finds them. Claims are kept only for recurring patterns
+  (including recurring strengths, resources, and exceptions) and stated preferences worth
+  revisiting, plus hypotheses, interventions, and support choices.
 - Exact evidence quotes support new user reports, reviews, corrections, preferences, and support
   choices. A pattern or preference may store that quote or shorten it by dropping your own words in
   their original order, never substituting or reordering them and never altering a negation, and
@@ -121,20 +131,26 @@ choices, and a derived semantic index.
 - What you say about another person, or about being watched or followed, is kept as your account,
   never as established fact about them.
 - Conflicts remain explicit; semantic similarity never establishes truth.
-
 - Claims record when you said something, and when it started only if you named a time; "last
   spring" stays a season, never a guessed date.
-- Asking in the conversation to forget something you said, in any memory mode, stops it coming back
+- Asking in the conversation to forget something you said, in any memory mode, matches up to five
+  earlier quotes, retrieved `round_ids`, and/or `topic_terms` and stops the topic coming back
   through claims, support choices, conversational preferences, past conversations, and session
-  summaries, even if it never became a claim. The archive keeps it until you delete it locally.
+  summaries, even if it never became a claim; encrypted forgotten-topic terms and anchor embeddings
+  keep sibling or synonym rounds suppressed during retrieval. The archive keeps it until you delete
+  it locally.
 - Correcting a detail you gave earlier ("actually I'm still in Rome") retires the old wording the
   same way, while your correction stays in memory.
 
-Retrieval combines lexical overlap, local multilingual embeddings, recency, focus, pending
-interventions, process preferences ranked by relevance, conflicts, relevant sessions, the parts of
-the formulation that bear on the message, hypotheses you rejected, and excerpts from every past
-exchange, not only recent ones. The most recent session and today's date are always in context.
-Results are bounded as complete JSON records. Missing embeddings fail closed.
+Retrieval fuses in-process Okapi BM25 and local multilingual embeddings (stored packed as encrypted
+`float16` vectors) via Reciprocal Rank Fusion (`RRF`), with a compound lexical gate (preventing
+single common-word flooding while preserving exact proper-noun recall), Maximal Marginal Relevance
+(`MMR`) diversity with a soft per-session cap, optional date/session/broad retrieval filters
+(`since`, `until`, `session_id`, `broad`), focus, pinned unreviewed prior-session interventions,
+process preferences ranked by relevance, conflicts, relevant sessions, the parts of the formulation
+that bear on the message, hypotheses you rejected, and excerpts from every past exchange, not only
+recent ones. The most recent session and today's date are always in context. Results are bounded as
+complete JSON records. Missing embeddings fail closed.
 
 ## Privacy modes and retention
 
@@ -192,31 +208,48 @@ filo protocol validate
 filo doctor
 ```
 
-In chat: `/case`, `/memory`, `/sessions [id]`, `/interventions`, `/correct <id> <text>`,
-`/forget <id>`, `/recap [weeks]`, `/wellbeing`, `/retry`, `/crisis`, `/end`, `/help`, and `/quit`.
-The Telegram bot adds `/start`, `/status`, and `/privacy`; its memory views are read-only, and
-correcting or forgetting by ID, login, export, and deletion stay in the local CLI. Asking in the
-conversation to correct or forget something works in both.
+In chat: `/case`, `/memory [page]`, `/sessions [page|id]`, `/interventions [page]`,
+`/correct <id> <text>`, `/forget <id>`, `/recap [weeks]`, `/wellbeing`, `/retry`, `/crisis`, `/end`,
+`/help`, and `/quit`. The full-screen Textual terminal UI provides an auto-growing multiline input
+(`Enter` sends, `Shift+Enter` or `Ctrl+J` adds a newline, `Up`/`Down` browse history, `Tab`
+completes slash commands), incremental Markdown streaming, collapsible tool traces, a
+`CommandPalette`, `Esc` mid-turn cancellation, `Ctrl+Y` to copy the latest reply, a token/cache/cost
+status bar, formatted memory views, and background rollover consolidation. The Telegram bot adds
+`/start`, `/status`, and `/privacy`, merges rapid multi-message bursts into one turn, consolidates
+expired sessions while idle, pauses typing once a draft streams, and supports Bot API 10.2
+`can_stop` / `stopped_message_generation`; its memory views are read-only, and correcting or
+forgetting by ID, login, export, and deletion stay in the local CLI. Asking in the conversation to
+correct or forget something works in both.
 
-The supported first-alpha provider is a personal ChatGPT Plus/Pro account through the experimental
-`codex:` OAuth path. A running chat or Telegram listener renews the ChatGPT token on its own before
-it expires or after a rejected request, and picks up `filo auth logout` or a new login without a
-restart. Setup also lists the models of an OpenAI-compatible `local:` server when one is
-reachable, so conversations can stay on your own hardware; set `FILO_LOCAL_BASE_URL` when that
-server is not on `http://localhost:8080/v1`. That path carries no support claim, and the remaining
-PydanticAI providers stay technical escape hatches. Telegram checks private-chat type and numeric
-allowlist and keeps configuration secrets out of process arguments.
+`filo setup` labels provider tiers explicitly. The sole release-cleared first-alpha support claim
+is **Tier 1 (Evaluated Alpha)**: a personal ChatGPT Plus/Pro account through the experimental
+`codex:` OAuth path (`codex:gpt-6.2-sol`), where a running chat or Telegram listener renews the
+token automatically before expiry or after a 401 and picks up `filo auth logout` or a new login
+without a restart. Setup also offers clearly labeled unevaluated **Tier 2 (API key)** providers
+(Anthropic, OpenAI, Google Gemini, OpenRouter, DeepSeek — keys are stored encrypted locally and
+passed directly to provider constructors without exporting them to `os.environ`) and **Tier 3
+(Local)** providers (any reachable OpenAI-compatible `local:` server, configured via
+`FILO_LOCAL_BASE_URL` defaulting to `http://localhost:8080/v1`, plus `ollama:`), with automatic
+context-window probing across providers. Neither Tier 2 nor Tier 3 carries an alpha support claim.
+Telegram checks private-chat type and numeric allowlist and keeps configuration secrets out of
+process arguments and service definitions.
 
-Between sessions, Filo remembers an experiment you agreed to try (what, when, and what you
-expected) and asks how it went at the start of the next session. `/recap [weeks]` lists recurring
-themes, what you tried, and what changed, from your records only. `/wellbeing` is an optional
-WHO-5 self-check: it is offered once, and reminders every two weeks come only if you turn them on.
-It shows your scores and their trend and is never a diagnosis.
+Between sessions, Filo remembers an experiment you agreed to try (what, when, what you expected, and
+an optional WOOP `if-then` coping plan), asks how it went at the start of the next session, and keeps
+unreviewed prior-session agreed experiments pinned in active context until reviewed. `/recap [weeks]`
+lists recurring themes, sessions, `What shifted` (meaningful changes), what you tried (including
+`if-then` plans), and what changed, from your records only. `/wellbeing` is an optional WHO-5
+self-check: it is offered once, and reminders every two weeks come only if you turn them on. It
+shows your scores, trend, and notable per-item shifts (`>= 2` points) locally without sending scores
+to any model, and is never a diagnosis.
 
-When a reply fails, Filo says why and what to do: a usage limit with its reset time, a ChatGPT login
-to renew (`filo auth login`), a conversation too long for the model (`/end`), or a temporary
-problem. `/retry` sends the failed message again. `filo doctor` shows the login, the Telegram
-service, and the last failure. A second `filo telegram` for the same data directory refuses to start.
+When a reply fails, Filo classifies the error per provider in English or Italian and says what to
+do: a usage limit (with its reset time on Codex) or provider quota issue, a ChatGPT login or API key
+problem, a conversation too long for the model (`/end`), a setup/model fix, or a temporary problem.
+`/retry` sends the failed message again when retrying can help. `filo doctor` checks file
+permissions, provider keys, the ChatGPT login, the Telegram service (including Linux systemd linger
+and any legacy Therapist service on macOS, Linux, or Windows), and the last failure. A second
+`filo telegram` for the same data directory refuses to start.
 
 Type `/crisis` in chat or in the Telegram bot for emergency and crisis resources (Italy/EU and US)
 in your locale. It is static text with no model call, so it works when the provider is down, and it
@@ -227,10 +260,11 @@ before consent.
 
 Filo started its own store as a clean break from Therapist, whose data directory it never reads.
 From there on, a newer Filo upgrades an older Filo store in place when it opens it, in one
-transaction: an upgrade that fails its checks or is interrupted is rolled back and leaves the store
-unchanged. A Filo process started before the upgrade, such as the Telegram listener, stops and asks
-to be restarted. A store written by a newer Filo is
-rejected without modification.
+transaction — including atomic migration from `filo-1` (Fernet) to `filo-2` (`AES-256-GCM` +
+`HKDF-SHA256` + AAD + packed `float16` vectors) while preserving `memory.key`. An upgrade that fails
+its integrity or foreign-key checks or is interrupted is rolled back and leaves the store unchanged.
+A Filo process started before the upgrade, such as the Telegram listener, stops and asks to be
+restarted. A store written by a newer Filo is rejected without modification.
 
 ## Development
 
@@ -239,6 +273,7 @@ uv sync --all-groups --extra dev
 uv run ruff format --check .
 uv run ruff check .
 uv run ty check src/filo
+uv audit --locked
 uv run coverage run -m pytest -m "not live"
 uv run coverage report
 uv run filo protocol validate
