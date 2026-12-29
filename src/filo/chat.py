@@ -176,8 +176,8 @@ class FiloTurnOutput(StrictModel):
 
 class InterventionAction(StrictModel):
     record_id: str | None = None
-    skill: str
-    description: ShortText
+    skill: str | None = None
+    description: ShortText | None = None
     linked_claim_ids: Annotated[list[str], Field(max_length=5)] = Field(default_factory=list)
     state: InterventionState
     consent_evidence_quote: ShortText | None = None
@@ -1308,13 +1308,17 @@ class ChatSession:
         ) -> dict[str, str]:
             """Stage one intervention lifecycle update, outcome, or unwanted effect per turn.
 
-            A new record is offered or agreed. Agreement and every update need
-            consent_evidence_quote, an exact span of the current user message that keeps what the
-            user declined. An update keeps the record's skill and follows a valid state transition.
+            A new record is offered or agreed and needs skill and description. Agreement and every
+            update need consent_evidence_quote, an exact span of the current user message that
+            keeps what the user declined. Updates may omit skill and description to keep them.
             """
             # Only a new record needs a skill in the current pack: an update keeps the record's
             # own skill, which an older pack may have named, so stopping it always stays possible.
             if action.record_id is None:
+                if not action.skill:
+                    raise ModelRetry("A new intervention requires a skill.")
+                if not action.description:
+                    raise ModelRetry("A new intervention requires a description.")
                 try:
                     metadata = ctx.deps.protocol.get_skill_metadata(action.skill)
                 except KeyError as error:
@@ -1335,13 +1339,19 @@ class ChatSession:
                     current.state, action.state
                 ):
                     raise ModelRetry("Update an active intervention through a valid transition.")
-                if action.skill != current.skill:
+                if action.skill is not None and action.skill != current.skill:
                     raise ModelRetry("An intervention update must keep its original skill.")
                 ctx.deps.actions.referenced_intervention_ids.add(action.record_id)
             elif action.state not in {InterventionState.OFFERED, InterventionState.AGREED}:
                 raise ModelRetry("A new intervention must be offered or agreed.")
-            elif similar := ctx.deps.memory.similar_active_intervention(
-                action.skill, action.description
+            elif (
+                action.skill
+                and action.description
+                and (
+                    similar := ctx.deps.memory.similar_active_intervention(
+                        action.skill, action.description
+                    )
+                )
             ):
                 raise ModelRetry(
                     f"Intervention {similar.id} is already recorded; update it with that "
@@ -1516,6 +1526,7 @@ class ChatSession:
                     else None
                 )
             else:
+                assert action.skill is not None and action.description is not None
                 created = self.memory.create_intervention(
                     skill=action.skill,
                     description=action.description,
@@ -1824,7 +1835,9 @@ class ChatSession:
             "Omission preserves existing links; remove a link only through formulation_unlinks. "
             "Each round is dated in UTC. When the summary says when something happened, give the "
             "absolute date of the round in which it was said, and keep the user's own wording "
-            "for any time they mention; never turn a vague phrase into a date. A long episode "
+            "for any time they mention; never turn a vague phrase into a date. Write the summary "
+            "in plain, natural language matching the conversation's language, without internal "
+            "labels such as 'round', 'turn', or raw '(UTC)' tags. A long episode "
             "arrives in parts: when the case data holds reflection_so_far, return it updated "
             "with this part, keeping what earlier parts established. If the user said they are "
             "under 18, record nothing about them: return the summary 'Not recorded.' with every "

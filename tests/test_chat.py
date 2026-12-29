@@ -2086,3 +2086,46 @@ def test_commit_consolidation_handles_concurrent_delete_and_monotonic_review_tim
     assert datetime.fromisoformat(reviewed_after) >= datetime.fromisoformat(reviewed_before)
     assert finished.ended_at is not None
     assert datetime.fromisoformat(finished.ended_at) == future_t0
+
+
+def test_record_intervention_update_omitting_skill_and_description_preserves_existing(
+    tmp_path: Path,
+) -> None:
+    store = MemoryStore(tmp_path)
+    session = store.start_session()
+    msg_id = store.save_turn(session, "Let's try closing Slack at 19:30.", "Agreed.", [])
+    created = store.create_intervention(
+        skill="take-a-small-step",
+        description="Close laptop and mute Slack at 19:30 for one evening.",
+        state=InterventionState.AGREED,
+        linked_claim_ids=[],
+        evidence_message_id=msg_id,
+        consent_quote="Let's try closing Slack at 19:30.",
+        evidence_text="Let's try closing Slack at 19:30.",
+    )
+
+    async def stream(messages: list[Any], _info: Any):
+        if _has_return(messages):
+            yield "Good to hear how Tuesday went."
+        else:
+            yield _tool(
+                "record_intervention",
+                {
+                    "action": {
+                        "record_id": created.id,
+                        "state": "tried",
+                        "consent_evidence_quote": "I tried it Tuesday and slept better.",
+                        "outcome": "Slept nearly seven hours on Tuesday.",
+                    }
+                },
+            )
+
+    chat = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US")
+    turn = chat.respond("I tried it Tuesday and slept better.")
+    assert turn.text == "Good to hear how Tuesday went."
+    updated = store.list_interventions()[0]
+    assert updated.id == created.id
+    assert updated.state is InterventionState.TRIED
+    assert updated.skill == "take-a-small-step"
+    assert updated.description == "Close laptop and mute Slack at 19:30 for one evening."
+    assert updated.outcome == "Slept nearly seven hours on Tuesday."

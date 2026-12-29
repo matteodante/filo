@@ -252,6 +252,26 @@ def test_claims_conflict_on_numbers_or_negation_alone() -> None:
     assert _claims_conflict("I sleep 5 hours a night", "I sleep 7 hours a night")
     assert _claims_conflict("I sleep well at night", "I do not sleep well at night")
     assert not _claims_conflict("I sleep well at night", "I sleep well at night lately")
+    # Distinct compatible patterns that share only one incidental verb or differ in having a
+    # named entity on one side only must never be linked as conflicts.
+    assert not _claims_conflict(
+        "I've been pulling away and letting messages sit unanswered.",
+        (
+            "Right now it feels like my brain thinks the only way to keep Clara close is to "
+            "stay sad, and if I start feeling lighter around friends, I'm letting her fade."
+        ),
+    )
+    assert not _claims_conflict(
+        "Ogni volta che provo a dire che un carico non è equo gira la frittata finché non cedo.",
+        (
+            "vorrei arrivare preparata, in modo da dire chiaramente che vorrei una divisione più "
+            "chiara dei compiti e dei meriti, senza esplodere ma nemmeno rimangiandomi tutto."
+        ),
+    )
+    assert not _claims_conflict(
+        "Da una parte voglio mettere un limite perché il progetto mi sta prosciugando.",
+        "rispondo su Slack anche alle 21 pur di non dare l'impressione di tirarmi indietro.",
+    )
 
 
 def test_replace_derived_rewrites_case_insensitively_without_duplicating() -> None:

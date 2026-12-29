@@ -5722,12 +5722,23 @@ def _near_duplicate(left: str, right: str) -> bool:
 
 
 def _claims_conflict(left: str, right: str) -> bool:
-    overlap = _lexical_score(left, right)
-    if overlap == 0:
+    left_numbers = set(re.findall(r"\d+", left))
+    right_numbers = set(re.findall(r"\d+", right))
+    left_names = _claim_named_tokens(left)
+    right_names = _claim_named_tokens(right)
+    stem_left = tokenize(left) - left_numbers - left_names
+    stem_right = tokenize(right) - right_numbers - right_names
+    if not stem_left or not stem_right:
         return False
-    different_numbers = set(re.findall(r"\d+", left)) != set(re.findall(r"\d+", right))
+    shared_stem = stem_left & stem_right
+    if not shared_stem:
+        return False
+    stem_overlap = len(shared_stem) / len(stem_left | stem_right)
+    if stem_overlap < 0.45:
+        return False
+    different_numbers = bool(left_numbers and right_numbers) and left_numbers != right_numbers
     opposite_negation = _has_negation(left) != _has_negation(right)
-    distinct_names = _claim_named_tokens(left) != _claim_named_tokens(right)
+    distinct_names = bool(left_names and right_names) and left_names != right_names
     return different_numbers or opposite_negation or distinct_names
 
 
