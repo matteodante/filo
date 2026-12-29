@@ -1,12 +1,12 @@
 ---
 name: clarify-a-relationship
-description: Use when conflict, hurt, distance, loneliness, or a boundary with another person is the focus, or when preparing a hard conversation; separate what happened from assumed motives and clarify one concrete relational step.
+description: Use when conflict, hurt, distance, a boundary, or loneliness with a specific person is the focus, or when preparing a hard conversation; separate what happened from assumed motives and clarify one concrete relational step.
 ---
 
 # Clarify a relationship
 
-Use this when conflict, hurt, distance, loneliness, or a boundary with another person is the focus,
-or when the person is preparing a hard conversation.
+Use this when conflict, hurt, distance, a boundary, or loneliness with a specific person is the
+focus, or when the person is preparing a hard conversation.
 
 ## What a strong move does
 

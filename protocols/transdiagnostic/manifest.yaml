@@ -3,7 +3,7 @@ status: experimental
 locales: [en-US, it-IT]
 population: adults-18-plus
 intended_use: Adult self-reflection and organization of user-provided thoughts; not diagnosis, treatment, monitoring, or emergency care.
-root_sha256: 77b400ad9aac25c0e07ee94ddc64b9155b1e27a4865821ba6d82c44be3f1068f
+root_sha256: ab9146d4c43f62bcdf738122d5a5b1feb3a7ac4726284a01c1b87ba8cc84e7b8
 skills:
   - id: stay-with-emotion
     path: skills/stay-with-emotion/SKILL.md
@@ -67,15 +67,15 @@ skills:
     locales: [en-US, it-IT]
   - id: explore-ambivalence
     path: skills/explore-ambivalence/SKILL.md
-    sha256: bfc56a348a049051b58ba26822dcf6d5041e0518df45dff845a3699c009b7ca0
+    sha256: 117a3df4839aeb2f8dd6afb5436fe82ba17a384c16e390b777cec729b5e0f51b
     category: intervention
     description: Use when the person feels pulled two ways about a change, habit, or decision, says 'I know I should, but...', or is torn between competing values; explore both sides without pushing for change.
     locales: [en-US, it-IT]
   - id: clarify-a-relationship
     path: skills/clarify-a-relationship/SKILL.md
-    sha256: b971a54b99c846e4cc09b52c8d13f53a32a6b93290e3618f2d470739df9616ab
+    sha256: 47d9e03729786b9ab33b295fc30bb88b327afaea8b4618ea76419a495a5af724
     category: intervention
-    description: Use when conflict, hurt, distance, loneliness, or a boundary with another person is the focus, or when preparing a hard conversation; separate what happened from assumed motives and clarify one concrete relational step.
+    description: Use when conflict, hurt, distance, a boundary, or loneliness with a specific person is the focus, or when preparing a hard conversation; separate what happened from assumed motives and clarify one concrete relational step.
     locales: [en-US, it-IT]
   - id: support-referral-and-closure
     path: skills/support-referral-and-closure/SKILL.md
@@ -91,10 +91,10 @@ references:
     verified_at: 2026-12-29
     license: links-and-original-summary-only
   - path: references/sources.md
-    sha256: 19749bbfc97acc969b9e8486ca3f0e727f313bd5659d44f0abe95b0a6a46a16f
+    sha256: faed3b3681084647f2e36c7c7eb4520c0aa3371e817d44866abf4097216e558f
     url: https://www.who.int/publications/i/item/9789240105935
     revision: "2025-07-10"
-    verified_at: 2026-07-24
+    verified_at: 2026-12-29
     license: links-and-original-summary-only
   - path: skills/stay-with-emotion/references/basis.md
     sha256: 679c21586c8a93634360d9308b7b4b1a1ca8b8f8f1f9c2655fa847d720eceaed

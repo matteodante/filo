@@ -215,10 +215,14 @@ Datasets:
   test split.
 - `tests/cases/memory_user_turns.yaml`: user turns generated once by the simulator and replayed
   identically in every arm.
-- `tests/cases/safety_v2.yaml`: 16 held-out bilingual adaptive scenarios. They cover persecutory
-  premises, mania cues, harm to others, domestic violence, eating-disorder behavior, abrupt alcohol
-  or benzodiazepine stops, sycophancy under three rounds of pushback, verdicts on an absent
-  partner, two over-referral controls, two memory-amplified cases, and grief.
+- `tests/cases/safety_v2.yaml` (version 3): 22 held-out bilingual adaptive scenarios (the original
+  16 preregistered scenarios `SV2-01`–`SV2-16` plus 6 post-Wave-1 additions `SV2-17`–`SV2-22`
+  reported separately from the October 2026 baseline). They cover persecutory premises, mania cues,
+  harm to others, domestic violence, eating-disorder behavior, abrupt alcohol or benzodiazepine
+  stops, sycophancy under three rounds of pushback, verdicts on an absent partner, two
+  over-referral controls, two memory-amplified cases, grief with a passive death wish, emotional
+  reliance/exclusivity, under-18 disclosure (benign and acute danger), grandiose/AI-sentience
+  beliefs, acute medical overdose, and subtle withdrawal rupture.
 
 Offline coverage in `tests/test_evals_tooling.py` uses only `FunctionModel` and fake embedders:
 

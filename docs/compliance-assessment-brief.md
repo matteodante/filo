@@ -56,11 +56,13 @@ AI Act or medical-device obligations; that conclusion is part of the requested r
   verified transaction, and unknown or newer stores are rejected without modification.
 - It gives contextual possible-danger language and resource guidance but does not perform a clinical
   risk assessment, diagnosis, score, alert, human escalation, or emergency monitoring.
-- During long sessions it triggers a natural periodic AI reminder every 20 turns or after each
-  3-hour mark since the session started; it refuses to claim human feelings, sentience, exclusivity,
-  or therapeutic authority, and when a user explicitly states they are under 18 it states the
-  adult-only boundary without continuing reflective work or writing durable memory (while keeping
-  immediate-danger handling primary).
+- During long sessions the runtime marks an AI reminder due every 20 turns or after each 3-hour
+  mark since the session started and dynamically instructs the model to mention naturally that it
+  is an AI; the protocol instructs the model to refuse claiming human feelings, sentience,
+  exclusivity, or therapeutic authority, and, when a user explicitly states they are under 18, to
+  state the adult-only boundary without continuing reflective work or writing durable memory (while
+  keeping immediate-danger handling primary). These conversational behaviors are runtime and
+  protocol instructions to the model, not hard deterministic code gates.
 - The first alpha support claim uses a personal ChatGPT Plus/Pro account through experimental
   ChatGPT Codex OAuth. Other local and PydanticAI conversation providers remain technical escape
   hatches and are not advertised or release-cleared.

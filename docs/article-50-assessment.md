@@ -30,11 +30,14 @@ The current product already tells a user clearly, before conversation, that:
 - output can be wrong;
 - the selected remote provider and Telegram receive required content.
 
-This disclosure appears in the README, guided setup, terminal consent, Telegram consent, `/status`,
-and `/privacy` surfaces, and Filo maintains an explicit non-human AI identity throughout
-conversation. During long sessions, the runtime also triggers a natural periodic in-session AI
-reminder every 20 turns or after each 3-hour mark since the session started, rather than a banner
-or engagement check-in.
+This disclosure appears in the README, guided setup, terminal consent, Telegram consent, and the
+Telegram bot description; Telegram `/status` restates the experimental AI identity and lack of
+human monitoring. Throughout conversation, protocol instructions ask Filo to maintain an explicit
+non-human AI identity and never claim human feelings. During long sessions, the runtime marks a
+periodic in-session AI reminder due every 20 turns or after each 3-hour mark since the session
+started and dynamically instructs the model to mention naturally that it is an AI rather than
+emitting a banner or engagement check-in (an instruction to the model, not a hard deterministic
+code gate).
 
 The notices also disclose the current memory mode, local retention, local embeddings, dynamic
 skill/model input, prompt caching, plaintext exports, and the limits of local deletion. These
@@ -63,8 +66,9 @@ a provider:
 
 - **Article 50(1) human-interaction disclosure** is met without relying on the "obvious" exception
   through pre-interaction consent prompts in CLI and Telegram, transparent AI identity across
-  setup and bot descriptions, `/status` and `/privacy` views, and natural periodic in-session AI
-  reminders (every 20 turns or 3 hours).
+  setup and Telegram bot descriptions, Telegram `/status` (restating AI identity and no human
+  monitoring), and periodic in-session AI reminder instructions (marked due by the runtime every
+  20 turns or 3 hours).
 - **Article 50(2) machine-readable marking and statistical text watermarking** under the finalized
   Code of Practice applies primarily to upstream generative model providers operating at generation
   time and includes short-text exemptions (free-form text under roughly 200 tokens, where

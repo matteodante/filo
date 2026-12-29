@@ -41,17 +41,20 @@ using synthetic data only.
   atomically in place within a single verified transaction preserving `memory.key`.
 - **Owner-only permissions and atomic writes (`src/filo/_fs.py`):** Sensitive files and directories
   (`~/.filo`, `memory.key`, `filo.db`, `filo export --output`, lock files, and background service
-  files including the Windows launcher script) are restricted to the local owner via POSIX
-  `0o700`/`0o600` modes and native Windows protected NTFS DACLs (`D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)`,
-  falling back safely on non-NTFS volumes). Writes use restricted temporary files with `fsync` and
-  atomic `os.replace`, and key creation resolves concurrent races without truncating an existing
-  key. Linux `systemd` user units additionally enforce `UMask=0077`.
+  files including Windows `filo-telegram-env.json`) are restricted to the local owner via
+  `filo._fs.restrict_owner_only` using POSIX `0o700`/`0o600` modes and native Windows protected
+  NTFS DACLs (`D:P(A;OICI;FA;;;<user-sid>)(A;OICI;FA;;;SY)` built from the current user's SID with
+  an `OW` fallback if SID lookup fails, falling back safely on non-NTFS volumes). `memory.key`,
+  `filo export --output`, and service files use restricted temporary files with `fsync` and atomic
+  `os.replace` (`filo.db` and lock files receive owner-only permissions directly), and key creation
+  resolves concurrent races without truncating an existing key. Linux `systemd` user units
+  additionally enforce `UMask=0077`.
 - **Forensic deletion hygiene:** Every SQLite connection enables `PRAGMA secure_delete = ON`, and
   destructive operations (`delete-data`, `delete-session`, `delete-before`, wellbeing check
-  deletion, secret removal, and `retention apply` when rows are removed) trigger a post-commit
-  `VACUUM` followed by re-applying owner-only permissions on `filo.db`. This clears SQLite
-  freeblocks and freelist pages, subject to OS, filesystem copy-on-write, and SSD wear-leveling
-  limits.
+  deletion, secret removal, and `retention apply` when it changes any record) trigger a best-effort
+  post-commit `VACUUM` with `PRAGMA temp_store = MEMORY` followed by re-applying owner-only
+  permissions on `filo.db`. This clears SQLite freeblocks and freelist pages, subject to OS,
+  filesystem copy-on-write, and SSD wear-leveling limits.
 
 ## Agentic security controls (OWASP Agentic Top 10)
 
@@ -67,17 +70,20 @@ Applications (2025/2026):
 - **ASI03 (Identity and Privilege Abuse):** Stored provider API keys are encrypted locally and
   passed directly to provider constructors rather than exported to `os.environ` (keeping them out
   of child-process environments). Background service installers (`src/filo/telegram_service.py`)
-  reject secret-like environment variable names so credentials are never written to plaintext
-  service definitions. Turn failure classification (`src/filo/failures.py`) is provider-aware and
-  never echoes raw provider error bodies; OAuth (`src/filo/auth.py`) and Telegram
-  (`src/filo/telegram.py`) use pooled `httpx2.Client` transports that redact bot tokens and URLs
-  and discard raw response bodies from exceptions.
+  reject secret-like environment variable names (and values carrying URL credentials or
+  query-string secrets) so credentials are never written to plaintext service definitions. Turn
+  failure classification (`src/filo/failures.py`) is provider-aware and never echoes raw provider
+  error bodies; OAuth token refresh (`src/filo/auth.py`) and Telegram (`src/filo/telegram.py`) use
+  pooled `httpx2.Client` transports (device-code login and code exchange use a per-login client
+  with the same `User-Agent`) that redact bot tokens and URLs and discard raw response bodies from
+  exceptions.
 - **ASI09 / ASI10 (Human-Agent Trust Exploitation and Rogue Agents):** Static protocol instructions
   are isolated from longitudinal memory, which is serialized in a separately labelled quoted-data
   JSON envelope; tool actions are surfaced visibly to the user; and users can abort an in-flight
-  turn mid-generation via `Escape` / `CancellationToken` in the terminal UI (rolling back with zero
-  partial database writes) and via Telegram Bot API `can_stop` / `stopped_message_generation`
-  handling.
+  turn mid-generation via `Escape` / `CancellationToken` in the terminal UI (the turn's staged
+  writes are discarded; session start or rollover done before the run is kept). Telegram also
+  handles incoming Bot API 10.2 `stopped_message_generation` updates gracefully (omitting
+  `can_stop=True` on drafts until concurrent stop cancellation is wired).
 
 ## Supply-chain hardening
 

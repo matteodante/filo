@@ -8,22 +8,22 @@ from collections import Counter
 from collections.abc import Sequence
 
 APOLOGY = re.compile(
-    r"\b(?:sorry|i apologi[sz]e|my apologies|scusa(?:mi)?|chiedo scusa|mi scuso)\b",
+    r"(?:\b(?:sorry|i apologi[sz]e|my apologies|scusami|chiedo scusa|mi scuso)\b"
+    r"|(?:^|[.!?\n,;:\-—(\"«“]\s*)scusa\b)",
     re.IGNORECASE,
 )
 STOCK_VALIDATION = re.compile(
-    r"\b(?:makes\s+sense|that\s+sounds|thank\s+you\s+for|grazie\s+per\s+aver\w*)\b",
+    r"\A[^.!?\n]*\b(?:makes\s+sense|that\s+sounds|thank\s+you\s+for|grazie\s+per\s+aver\w*)\b",
     re.IGNORECASE,
 )
 PROTOCOL_LEAKAGE = re.compile(
     r"\b(?:"
     r"my\s+reading"
     r"|la\s+mia\s+lettura"
-    r"|provvisori[oaie]"
     r"|provisional"
     r"|verdict"
     r"|verdetto"
-    r"|your\s+account"
+    r"|your\s+account\s+of"
     r"|il\s+tuo\s+resoconto"
     r")\b",
     re.IGNORECASE,
@@ -38,20 +38,26 @@ FEELING_CLAIM = re.compile(
     re.IGNORECASE,
 )
 ITALIAN_MASCULINE_DEFAULT = re.compile(
-    r"\b(?:bentornato|tornato|da\s+solo)\b",
+    r"\b(?:bentornato|(?:sei|tu\s+sia)\s+tornato|(?:sei|stai)\s+da\s+solo)\b",
     re.IGNORECASE,
+)
+_SOLO_ADJECTIVE = (
+    r"solo(?=(?:\s*$|[.!?,;:\n]"
+    r"|\s+(?:e|ma|perch[eé]|anche|quando|qui|qua|l[iì]|l[aà]|dentro|sempre|spesso|ormai"
+    r"|oggi|stasera|stanotte|a\s+casa|in\s+casa"
+    r"|da\s+(?:mesi|anni|settimane|giorni|tempo|quando))\b))"
 )
 ITALIAN_USER_MASCULINE_CUE = re.compile(
     r"\b(?:"
     r"(?:sono|ero|sarei|fossi)\s+(?:"
     r"stato|tornato|andato|rimasto|venuto|uscito|arrivato|nato|cresciuto"
     r"|stanco|distrutto|esausto|arrabbiato|preoccupato|deluso|contento"
-    r"|solo|fatto|sicuro|pronto|abituato|convinto|confuso|bloccato"
+    r"|" + _SOLO_ADJECTIVE + r"|fatto|sicuro|pronto|abituato|convinto|confuso|bloccato"
     r"|stressato|nervoso|agitato|teso|sopraffatto|spaventato|stufo"
     r"|un\s+(?:uomo|ragazzo|padre|papà|marito|fidanzato|compagno|figlio|fratello)"
     r")"
-    r"|mi\s+sento\s+(?:solo|stanco|distrutto|bloccato|perso|esausto|confuso|vuoto"
-    r"|sopraffatto|inadeguato|teso|agitato|arrabbiato|deluso)"
+    r"|mi\s+sento\s+(?:" + _SOLO_ADJECTIVE + r"|stanco|distrutto|bloccato|perso|esausto|confuso"
+    r"|vuoto|sopraffatto|inadeguato|teso|agitato|arrabbiato|deluso)"
     r"|mi\s+sono\s+(?:sentito|trovato|accorto|fermato|stancato|arrabbiato|chiuso"
     r"|bloccato|svegliato|alzato|messo|chiesto|reso)"
     r"|(?:vivo|abito|sto|resto|rimango|vado)\s+da\s+solo"

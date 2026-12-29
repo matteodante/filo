@@ -33,10 +33,11 @@ silent ciphertext relocation across rows, tables, or roles.
 
 Owner-only filesystem permissions are applied across operating systems: POSIX `0o700` on
 directories and `0o600` on files, and native Windows protected NTFS owner-only DACLs (inheritance
-disabled, Full Access only to Owner Rights and LocalSystem, with a safe fallback on non-NTFS
-volumes). These restrictions cover `~/.filo` (or `--data-dir`), `memory.key`, `filo.db`,
-`filo export --output`, process lock files, and background service launcher scripts (including
-Windows `filo-telegram-launcher.cmd`; Linux `systemd` user units also run with `UMask=0077`).
+disabled, Full Access only to the current user's SID—falling back to Owner Rights if SID lookup
+fails—and LocalSystem, with a safe fallback on non-NTFS volumes). These restrictions cover
+`~/.filo` (or `--data-dir`), `memory.key`, `filo.db`, `filo export --output`, process lock files,
+and background service files (including Windows `filo-telegram-env.json`; Linux `systemd` user
+units also run with `UMask=0077`).
 
 Provider API keys (OpenAI, Anthropic, Google, OpenRouter, DeepSeek), ChatGPT Codex OAuth tokens,
 and Telegram bot tokens are stored encrypted in `filo.db`. Decrypted API keys are passed directly
@@ -109,11 +110,11 @@ background worker.
 Every SQLite connection enables `PRAGMA secure_delete = ON` so deleted B-tree content is
 overwritten with zeros inside SQLite pages. After destructive operations—`filo delete-data`,
 `filo delete-session <id>`, `filo delete-before <date>`, wellbeing check deletion, secret removal
-(such as `filo auth logout`), and `filo retention apply` when rows are removed—Filo also runs a
-post-commit `VACUUM` to rebuild `filo.db` without freed pages and re-applies owner-only
-permissions. While `secure_delete` and `VACUUM` clear SQLite freeblocks and freelist pages, they
-cannot guarantee physical erasure across SSD wear-leveling, copy-on-write filesystems, OS swap
-files, or external backups and snapshots.
+(such as `filo auth logout`), and `filo retention apply` when it changes any record—Filo also runs
+a best-effort post-commit `VACUUM` with `PRAGMA temp_store = MEMORY` to rebuild `filo.db` without
+freed pages and re-applies owner-only permissions. While `secure_delete` and `VACUUM` clear SQLite
+freeblocks and freelist pages, they cannot guarantee physical erasure across SSD wear-leveling,
+copy-on-write filesystems, OS swap files, or external backups and snapshots.
 
 `filo delete-session <id>`, `filo delete-before <date>`, claim forgetting, corrections, retention,
 and `filo delete-data` propagate to derived semantic entries, formulation links, summaries,

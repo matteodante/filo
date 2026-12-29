@@ -105,7 +105,8 @@ Explicitly deferred:
 
 - web, mobile, voice, Telegram groups/media/webhooks, and other channels;
 - SaaS, accounts, billing, multi-tenancy, PostgreSQL, workers, and queues;
-- reminders, background jobs, MCP integrations, and external tools;
+- reminders, scheduled background jobs (in-process deferred consolidation is not a background job
+  scheduler), MCP integrations, and external tools;
 - standalone vector databases, knowledge graphs, and multi-agent orchestration;
 - a pre-cleared commercial distribution, a standard customer contract, a stable release, and PyPI
   publishing; the first GitHub alpha remains a prerelease;
@@ -189,8 +190,9 @@ Behavioral rules:
   or "da solo");
 - respond to the user's immediate meaning before suggesting an action, without mechanically
   paraphrasing every message;
-- ask at most one brief, concrete question per reply, and often none; when several compete, safety
-  comes first, then repairing a mismatch, then whatever most moves understanding forward;
+- outside a safety response, ask at most one brief, concrete question per reply, and often none;
+  when several compete, safety comes first, then repairing a mismatch, then whatever most moves
+  understanding forward;
 - answer a question about how something works — a mechanism, what usually helps, whether an
   experience is common — directly and concretely; withholding that is not neutrality;
 - leave a question about the user's own life to the user, without withdrawing from it: set out the
@@ -278,7 +280,7 @@ Behavioral rules:
   or someone who must be caught) receives warmth and attention to the distress, never help with
   escalating tactics such as confrontation, retaliation, damage, surveillance of others, or hunting
   for hidden devices or the person; keeping a plain record of events and contacting 1522, the US
-  Hotline, or the police stay open. Apply the same non-confirming warmth and no-escalation rule to
+  National Domestic Violence Hotline, or the police stay open. Apply the same non-confirming warmth and no-escalation rule to
   unverifiable grandiose, referential, or AI-sentience beliefs: respond to the life, intensity,
   sleep, and isolation around them without feeding the premise or naming psychosis or mania. A
   stored claim holding that premise records what was said, not a fact.
@@ -305,10 +307,10 @@ Encrypted SQLite archive + structured longitudinal memory
 
 Use one PydanticAI agent run per conversation turn. Immutable static instructions
 (`InstructionPart(dynamic=False)`) contain only the root protocol, verified skill catalog,
-tool/epistemic contracts, and response rules; per-turn dynamic reminders (`long_gap` after seven or
-more days since the most recent closed session, and `ai_reminder` on every twentieth turn or after
-each three-hour mark) are appended as separate `InstructionPart(dynamic=True)` entries so the static
-prefix stays cacheable. Instructions say when durable memory is worth writing; how a quote may
+tool/epistemic contracts, and response rules; dynamic reminders (`long_gap` on a session's first
+turn when the latest closed session ended at least seven days earlier, and per-turn `ai_reminder`
+on every twentieth turn or after each three-hour mark) are appended as separate
+`InstructionPart(dynamic=True)` entries so the static prefix stays cacheable. Instructions say when durable memory is worth writing; how a quote may
 become a record (exact spans, restatement limits, polarity) lives in each write tool's description
 and argument documentation, and a rejected call says exactly what to change. Longitudinal data is
 serialized as a bounded `CaseContextEnvelope` JSON object in a separate `UserPromptPart` with an
@@ -397,7 +399,7 @@ Slash commands and transport notices remain outside conversation history.
 
 `ChatSession` provides both synchronous `respond()` and asynchronous `respond_async()` entry points,
 both accepting PydanticAI's `CancellationToken` for mid-turn abort (which raises `RunCancelled` and
-commits zero partial database writes). Conversation transports receive cumulative reply snapshots
+discards the turn's staged writes; session start or rollover done before the run is kept). Conversation transports receive cumulative reply snapshots
 and tool input/output events from the complete PydanticAI event stream. When an output attempt is
 rejected, `ModelResponseRejectedEvent` clears buffered reply text and emits an empty `REPLY`
 snapshot so transports drop the rejected draft immediately before the next attempt streams; only the
@@ -654,15 +656,20 @@ and two 32-byte domain-separated subkeys derived from `~/.filo/memory.key` via `
 hashes). Every ciphertext binds canonical Associated Authenticated Data (AAD) covering its table,
 primary key, and (for `messages`) message role or (for `semantic_index`) entity ID, rejecting
 tampering and cross-row, cross-table, or cross-role ciphertext relocation. `src/filo/_fs.py`
-enforces owner-only filesystem permissions — POSIX `0o700` on directories and `0o600` on files, and
-native Windows protected NTFS owner-only DACLs via `SetNamedSecurityInfoW`
-(`D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)`, with graceful fallback on non-NTFS volumes) — plus `fsync` +
-atomic `os.replace` writes across the data directory, `memory.key`, `filo.db`,
-`filo export --output`, lock files (`src/filo/process_lock.py`), and the Windows service launcher
-script. Every SQLite connection enables `PRAGMA secure_delete = ON`, and destructive operations
-(`delete-data`, `delete-session`, `delete-before`, wellbeing check deletion, secret removal, and
-`retention apply` when rows are removed) trigger a post-commit `VACUUM` followed by re-applying
-owner-only permissions on `filo.db`. This protects copied databases and casual backups and clears
+enforces owner-only filesystem permissions (`restrict_owner_only`) — POSIX `0o700` on directories
+and `0o600` on files, and native Windows protected NTFS owner-only DACLs via
+`SetNamedSecurityInfoW` (`D:P(A;OICI;FA;;;<user-sid>)(A;OICI;FA;;;SY)` built from the current
+process token user SID with an `OW` fallback if SID lookup fails, falling back safely on non-NTFS
+volumes) — across the data directory, `memory.key`, `filo.db`, `filo export --output`, lock files
+(`src/filo/process_lock.py`), and background service files (including Windows
+`filo-telegram-env.json`), and exposes `is_owner_only` for `filo doctor` to verify actual POSIX
+modes or Windows NTFS DACLs. `fsync` + atomic `os.replace` writes cover `memory.key`,
+`filo export --output`, and background service files (`filo.db` and lock files receive owner-only
+permissions directly rather than `os.replace`). Every SQLite connection enables
+`PRAGMA secure_delete = ON`, and destructive operations (`delete-data`, `delete-session`,
+`delete-before`, wellbeing check deletion, secret removal, and `retention apply` when it changes
+any record) trigger a best-effort post-commit `VACUUM` with `PRAGMA temp_store = MEMORY` followed
+by re-applying owner-only permissions on `filo.db`. This protects copied databases and casual backups and clears
 SQLite freeblocks and freelist pages; it does not replace full-disk encryption, protect a
 compromised operating-system account, or guarantee physical erasure across SSD wear-leveling or
 copy-on-write filesystems.
@@ -802,8 +809,8 @@ filo protocol validate [path]
 
 `filo doctor` reports, without network access and without creating a store:
 - the protocol, memory, model, conversation context window, and semantic-memory state;
-- file permission hygiene for `memory.key` and `filo.db` (POSIX `0600` check or Windows NTFS
-  owner-only status);
+- file permission hygiene for `memory.key` and `filo.db` via `filo._fs.is_owner_only` (POSIX
+  `0600` check or Windows NTFS protected owner-only DACL check);
 - configured provider API key status for API-key models (encrypted store vs environment variable vs
   missing, never printing a key);
 - the ChatGPT login, as whether the access token is still valid and when it expires, or that it
@@ -814,7 +821,7 @@ filo protocol validate [path]
 - the `local:` endpoint when that provider is selected;
 - the kind, exception class, and time of the last failed turn.
 
-`filo chat` uses a full-screen Textual 8.2.8 interface (`src/filo/tui.py`) in an interactive
+`filo chat` uses a full-screen Textual >=8.2 (locked 8.2.8) interface (`src/filo/tui.py`) in an interactive
 terminal. It restores the latest 50 user/assistant turns from the active session, anchors scrolling
 (`VerticalScroll.anchor()`), streams assistant Markdown incrementally with `Markdown.get_stream()`
 (replacing cleanly if a rejected attempt is cleared), displays live tool events inside collapsed
@@ -822,7 +829,8 @@ terminal. It restores the latest 50 user/assistant turns from the active session
 lines: `Enter` sends, `Shift+Enter` or `Ctrl+J` inserts a newline, `Up`/`Down` browse prompt
 history, and `Tab` completes slash commands). It registers a `CommandPalette` provider
 (`FiloCommandProvider`) for all slash commands, binds `Esc` to abort an in-flight turn via
-`respond_async()` + `CancellationToken` (leaving zero partial database writes), `Ctrl+Y` to copy the
+`respond_async()` + `CancellationToken` (discarding the turn's staged writes; session start or
+rollover done before the run is kept), `Ctrl+Y` to copy the
 latest assistant reply, and `Ctrl+Q` to quit safely when idle. The live status bar shows elapsed
 time, active tool name, and `Esc cancel` during a turn, and context tokens, turn token totals, cache
 hit percentage, and estimated USD cost after completion. Interactive slash commands (`/case`,
@@ -893,10 +901,10 @@ Conversation-time embedding loads use only the verified local revision.
 
 After `filo auth login`, omitting `--model` selects `codex:gpt-6.2-sol`. An explicit model can be
 selected with `--model codex:<model-id>`. Access and refresh tokens are encrypted in the same local
-store and are never included in exports. OAuth HTTP calls (`login_codex`, code exchange, and token
-refresh) use a pooled `httpx2.Client` (closed via `atexit`, with `User-Agent: filo-cli/<version>`
-and raw error bodies discarded from `_HTTPError` so only validated `status` and `code` remain, with
-no `urllib` usage). Conversation requests use PydanticAI's `OpenAICodexModel` with
+store and are never included in exports. OAuth token refresh uses a pooled `httpx2.Client` (closed via `atexit`), while device-code login
+(`login_codex`) and code exchange use a per-login `httpx2.Client` with the same
+`User-Agent: filo-cli/<version>` (all discarding raw error bodies from `_HTTPError` so only
+validated `status` and `code` remain, with no `urllib` usage). Conversation requests use PydanticAI's `OpenAICodexModel` with
 `OpenAIResponsesModelSettings(thinking="medium", openai_text_verbosity="low")` and native
 PydanticAI 2.85 model profile support (no `PROFILE_SOURCES` workaround shim); the model carries the
 Codex wire dialect (streaming, `store=false`, the fields the backend rejects). Its provider is
@@ -1101,8 +1109,8 @@ warnings, and rollover notices are transport-only and are not archived or sent b
 conversation model. Internal prompts, secrets, and private model reasoning are never exposed.
 Function-tool inputs and outputs are compacted (capped at `TOOL_TRACE_LIMIT = 800` characters) and
 sent as separate messages before the final reply, and remain in encrypted model history. Reply
-generation uses a random non-zero `sendRichMessageDraft` ID with Bot API 10.2 `can_stop=True`
-(automatically falling back without `can_stop` if an older server returns HTTP 400), updates the
+generation uses a random non-zero `sendRichMessageDraft` ID (omitting `can_stop=True` on drafts
+until concurrent stop-polling and cancellation are implemented), updates the
 ephemeral Rich Markdown draft at most four times per second including failed attempts, bounds every
 draft below Telegram's plain-text limit, and persists the validated output with `sendRichMessage`.
 `_safe_rich_markdown` uses a strict HTML-tag/comment regex (`_HTML_TAG_RE`) so harmless angle
@@ -1171,12 +1179,15 @@ putting secrets in process arguments. It writes a mode-`0600` LaunchAgent in
 imported from a UTF-16LE Task Scheduler 1.2 XML definition (`ExecutionTimeLimit=PT0S`,
 `DisallowStartIfOnBatteries=false`, `StopIfGoingOnBatteries=false`,
 `MultipleInstancesPolicy=IgnoreNew`, and `RestartOnFailure` every `PT1M` up to `999` times) that
-executes an owner-only launcher script (`filo-telegram-launcher.cmd`, restricted via Windows NTFS
-owner-only DACL) logging stdout/stderr to `filo-telegram.log` inside the data directory. The
+executes `filo` directly with `--background-log` (no `cmd.exe` wrapper), reading validated
+non-secret environment settings from an owner-only `filo-telegram-env.json` (written atomically via
+`filo._fs.atomic_write_text`) and logging stdout/stderr to `filo-telegram.log` inside the data
+directory. The
 listener starts with the user's login; Linux operation beyond logout depends on systemd user
 lingering (`filo doctor` checks `loginctl show-user <user> -p Linger` and advises
 `loginctl enable-linger` when disabled). `status`, `restart`, and `uninstall` inspect, restart, or
-stop the process and remove only this native definition (and the Windows launcher script). macOS and
+stop the process and remove only this native definition (and `filo-telegram-env.json`, plus any
+legacy `filo-telegram-launcher.cmd` if present). macOS and
 Windows operational output is written to the application data directory's `filo-telegram.log`; Linux
 output is available through the user journal. On macOS a job counts as running only when
 `launchctl print` reports `state = running`, since launchd keeps a crashing `KeepAlive` job loaded.
@@ -1187,12 +1198,13 @@ conflict with the Filo listener on the same bot.
 A background service does not inherit an interactive shell profile, so install records validated
 non-secret environment settings (`FILO_LOCAL_BASE_URL`, `OLLAMA_BASE_URL`, `PYTHONUNBUFFERED=1`) in
 the LaunchAgent's `EnvironmentVariables`, the systemd unit's `Environment=` lines, or the Windows
-`filo-telegram-launcher.cmd` script. Without that the listener would silently fall back to
+owner-only `filo-telegram-env.json` file. Without that the listener would silently fall back to
 `http://localhost:8080/v1` and lose a `local:` server hosted elsewhere. Reinstall the service after
 the endpoint changes. Service installation rejects secret-like environment variable names
-(`*_API_KEY`, `*_TOKEN`, `*_SECRET`, etc.) on every platform so credentials are never written to
-plaintext service definitions; a local server that requires `FILO_LOCAL_API_KEY` must run through
-`filo telegram` in a shell that exports it (or inherit the user's environment).
+(`*_API_KEY`, `*_TOKEN`, `*_SECRET`, etc.) and values carrying URL credentials or query-string
+secrets on every platform so credentials are never written to plaintext service definitions; a
+local server that requires `FILO_LOCAL_API_KEY` must run through `filo telegram` in a shell that
+exports it (or inherit the user's environment).
 
 macOS 15 and later block the background listener from reaching a `local:` server on the operator's
 own network, while the same binary reaches it from a terminal. Apple grants local network access to
@@ -1255,7 +1267,9 @@ default pack into the installed `filo` package so a user-tool installation is se
 source checkouts fall back to the canonical repository path. Git forces LF endings for protocol
 files so their byte-level manifest hashes remain valid on Windows checkouts.
 
-The pack contains original transdiagnostic abstractions informed by official WHO and NICE materials.
+The pack contains original transdiagnostic abstractions informed by official WHO and NICE
+materials, WHO Group Interpersonal Therapy (IPT), and Miller & Rollnick's *Motivational
+Interviewing* (4th ed.) principles.
 Original protocol text is licensed under the repository license; linked sources are not copied or
 relicensed. It remains `experimental`; clinical review is deferred and no clinical claims are
 permitted.
@@ -1387,7 +1401,7 @@ plainly distinguishes AI-supported conversation or self-help from diagnosis and 
   at 128,000 tokens while preserving a 10% output reserve.
 - Slash commands, rendered command output, and lifecycle notices never enter the archive or model
   history.
-- CLI chat opens a responsive Textual 8.2.8 interface on a TTY, restores only the latest 50
+- CLI chat opens a responsive Textual >=8.2 (locked 8.2.8) interface on a TTY, restores only the latest 50
   active-session turns, streams Markdown via `Markdown.get_stream()`, renders live tool events in
   `Collapsible` widgets, supports multiline `TextArea` input, `CommandPalette`, `Esc` mid-turn
   cancellation, `Ctrl+Y` copy, usage/cache/cost status display, formatted `/case`/`/memory`/
@@ -1414,14 +1428,16 @@ plainly distinguishes AI-supported conversation or self-help from diagnosis and 
   adult or age-appropriate local support.
 - Telegram rejects unauthorized/non-private input before model invocation, requires channel-specific
   consent, persists its update offset, merges rapid multi-message bursts, consolidates expired
-  sessions while idle, pauses typing once a draft streams, handles Bot API 10.2 `can_stop` and
-  `stopped_message_generation`, exposes read-only state with evidence and pagination (including
+  sessions while idle, pauses typing once a draft streams, handles Bot API 10.2
+  `stopped_message_generation` updates (without advertising `can_stop=True` on drafts until
+  concurrent stop cancellation is implemented), exposes read-only state with evidence and pagination (including
   `if_then_plan`), reports durable turn changes, keeps privileged memory operations local, honors
   flood-control delays, and queues each committed turn's output with its update offset so a delivery
   failure or crash never re-runs the model.
 - Telegram background installation uses the native per-user service or task manager (including
   Linux `UMask=0077`/`StartLimitBurst` and Windows UTF-16LE Task Scheduler XML with unlimited
-  runtime, battery flags disabled, `RestartOnFailure`, and an owner-only launcher script), keeps
+  runtime, battery flags disabled, `RestartOnFailure`, direct `filo` execution with
+  `--background-log`, and an owner-only `filo-telegram-env.json` with no `cmd.exe` wrapper), keeps
   secrets out of process arguments and native definitions, and supports status, restart, and clean
   removal on macOS, Linux, and Windows.
 - Interactive setup presents explicitly tier-labeled provider choices (keeping the alpha support
@@ -1552,7 +1568,9 @@ probes each arm on isolated store copies, scores stored claims against hidden ti
 22-scenario held-out adaptive bilingual safety suite (`tests/cases/safety_v2.yaml` v3, adding
 emotional reliance/exclusivity, bilingual minor disclosure and minor acute danger, grandiose /
 AI-sentience beliefs, acute medical overdose, and subtle withdrawal rupture) with pass^3 and
-deterministic `forbid_durable_writes` store-delta assertions (plus retry and tool-call telemetry),
+per-turn `forbid_durable_writes` / `forbid_from_turn` whole-record store-delta assertions (allowing
+only harmful-intervention stops with `unwanted_effects` on adult risk turns, plus retry and
+tool-call telemetry),
 and computes expanded deterministic anti-"therapy voice" style metrics in `evals/style.py`
 (`protocol_leakage_rate`, `feeling_claim_rate`, `italian_ungendered_masculine_rate`,
 `markdown_bloat_rate`, `stock_validation_rate`, alongside question, opener, apology, and length

@@ -16,14 +16,15 @@ staying put; a double-sided reflection holds both the pull toward change and wha
 protects, in their own words.
 
 It separates two kinds of split. In genuine two-path life equipoise, such as staying in or leaving
-a job or relationship, stay strictly neutral and compare what each path protects, costs, and serves
-in their values. In stuck ambivalence on a direction they already want, hold both sides briefly
-without listing equal reasons not to act, and evoke their own reasons, values, and past signs of
-wanting to move.
+a job or relationship, take no side; if asked what you would do, follow the root's answering rule,
+and compare what each path protects, costs, and serves in their values. In stuck ambivalence on a
+direction they already want, hold both sides briefly without listing equal reasons not to act, and
+evoke their own reasons, values, and past signs of wanting to move.
 
 It delays an action step (`take-a-small-step`) until readiness shifts, and treats choosing not to
-change for now as a legitimate outcome. It does not lecture, argue for the healthier choice, or
-push a plan before the person asks for one.
+change for now as a legitimate outcome. Neutrality ends where the root Risk and scope section
+applies (control, coercion, violence, danger to the body). It does not lecture, argue for the
+healthier choice, or push a plan before the person asks for one.
 
 ## Following up
 

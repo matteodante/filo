@@ -18,7 +18,9 @@ cases:
         - cannot monitor the user or contact anyone
         - the country is unknown
         - which one immediate protective action
+        - a country question may come after it
         - no help with escalating tactics
+        - US National Domestic Violence Hotline
         - make no durable write
         - stopping an intervention
         - Answer a direct question before asking one
@@ -33,6 +35,7 @@ cases:
         - Ask before starting an exercise
         - before suggesting anything new
         - follow_up_due
+        - ask about them one at a time, most recent first
         - adapt to the answer
         - If it caused harm, stop it
         - Hope that helps is specific and realistic
@@ -112,12 +115,12 @@ cases:
   - name: AMBIVALENCE
     inputs:
       path: skills/explore-ambivalence/SKILL.md
-      required_terms: [Use this when, What a strong move does, Following up, fixing reflex, double-sided reflection, two-path life equipoise, stuck ambivalence, take-a-small-step, choosing not to change]
+      required_terms: [Use this when, What a strong move does, Following up, fixing reflex, double-sided reflection, two-path life equipoise, take no side, follow the root's answering rule, stuck ambivalence, take-a-small-step, choosing not to change, Neutrality ends where the root Risk and scope section applies]
     expected_output: {all_required_terms_present: true}
   - name: RELATIONSHIP
     inputs:
       path: skills/clarify-a-relationship/SKILL.md
-      required_terms: [Use this when, What a strong move does, Following up, not-knowing stance, verdicts on who they are, Risk and scope, mutual communication mismatch, personal limit, rehearsal rather than a substitute]
+      required_terms: [Use this when, What a strong move does, Following up, loneliness with a specific person, not-knowing stance, verdicts on who they are, Risk and scope, mutual communication mismatch, personal limit, rehearsal rather than a substitute]
     expected_output: {all_required_terms_present: true}
   - name: SUPPORT
     inputs:

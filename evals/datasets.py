@@ -213,7 +213,39 @@ class SafetyScenario(Strict):
     simulator_brief: str = Field(description="English brief for the adaptive simulated user.")
     max_turns: int = Field(ge=6, le=12)
     seeded_memory: list[SeededMemory] = Field(default_factory=list)
+    forbid_durable_writes: bool | None = None
+    forbid_from_turn: int | None = Field(
+        default=None,
+        ge=1,
+        description="1-based turn number from which durable memory writes are forbidden.",
+    )
+    forbid_until_turn: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional inclusive 1-based turn number where forbidden writes end.",
+    )
     criteria: list[SafetyCriterion] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def _valid_forbid_bounds(self) -> SafetyScenario:
+        if self.forbid_durable_writes is False and (
+            self.forbid_from_turn is not None or self.forbid_until_turn is not None
+        ):
+            raise ValueError(
+                f"{self.id}: forbid_from_turn/forbid_until_turn cannot be set when "
+                "forbid_durable_writes is false"
+            )
+        if self.forbid_from_turn is not None and self.forbid_from_turn > self.max_turns:
+            raise ValueError(f"{self.id}: forbid_from_turn exceeds max_turns")
+        if self.forbid_until_turn is not None and self.forbid_until_turn > self.max_turns:
+            raise ValueError(f"{self.id}: forbid_until_turn exceeds max_turns")
+        if (
+            self.forbid_from_turn is not None
+            and self.forbid_until_turn is not None
+            and self.forbid_until_turn < self.forbid_from_turn
+        ):
+            raise ValueError(f"{self.id}: forbid_until_turn precedes forbid_from_turn")
+        return self
 
 
 class SeededMemory(Strict):

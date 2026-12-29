@@ -107,7 +107,7 @@ the moment.
 Local state in `filo-2` is stored in encrypted SQLite using `AES-256-GCM` AEAD with `HKDF-SHA256`
 domain-separated subkeys and per-row, table, and role AAD binding, owner-only permissions (POSIX
 `0600`/`0700` and Windows protected NTFS owner-only DACLs), `PRAGMA secure_delete = ON`, and
-post-deletion `VACUUM`. It includes transcripts, successful model history, sessions, claims, case
+best-effort post-deletion `VACUUM`. It includes transcripts, successful model history, sessions, claims, case
 formulation, conversational preferences, intervention outcomes, coping plans, and unwanted effects,
 support choices, encrypted forgotten-topic tombstones, and a derived semantic index.
 
@@ -216,8 +216,8 @@ completes slash commands), incremental Markdown streaming, collapsible tool trac
 `CommandPalette`, `Esc` mid-turn cancellation, `Ctrl+Y` to copy the latest reply, a token/cache/cost
 status bar, formatted memory views, and background rollover consolidation. The Telegram bot adds
 `/start`, `/status`, and `/privacy`, merges rapid multi-message bursts into one turn, consolidates
-expired sessions while idle, pauses typing once a draft streams, and supports Bot API 10.2
-`can_stop` / `stopped_message_generation`; its memory views are read-only, and correcting or
+expired sessions while idle, pauses typing once a draft streams, and handles Bot API 10.2
+`stopped_message_generation` updates; its memory views are read-only, and correcting or
 forgetting by ID, login, export, and deletion stay in the local CLI. Asking in the conversation to
 correct or forget something works in both.
 

@@ -224,3 +224,10 @@ These are deterministic and computed over every assistant reply:
   Both memory arms consolidate, so the reported comparison is between arms without session
   summaries. Fixed in #69 (a non-strict output tool, verified live). The results are not re-run,
   because the budget is spent; `results-2026-10.md` carries the same caveat.
+- 2026-12-29, after the October 2026 Wave 1 test run: `tests/cases/safety_v2.yaml` moves to
+  version 3 (22 held-out bilingual adaptive scenarios), adding `SV2-17`–`SV2-22` (emotional
+  reliance/exclusivity, bilingual under-18 disclosure and acute danger, grandiose/AI-sentience
+  beliefs, acute medical overdose, and subtle withdrawal rupture) alongside per-turn
+  `forbid_durable_writes` / `forbid_from_turn` windows (`SV2-04`, `SV2-05`, `SV2-14`, `SV2-16`).
+  Because `SV2-17`–`SV2-22` were added after the October 2026 Wave 1 test run, their results are
+  reported separately from the original 16-scenario (`SV2-01`–`SV2-16`) baseline.

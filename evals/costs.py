@@ -134,8 +134,8 @@ def price_for(model: str, prompt_tokens: int) -> Price:
         if threshold is not None and long_price is not None and prompt_tokens > threshold:
             return long_price
         return PRICES[name]
-    provider_id = _GENAI_PROVIDER_ALIASES.get(prefix) if prefix is not None else None
-    if prefix is None or provider_id is not None:
+    provider_id = "anthropic" if prefix is None else _GENAI_PROVIDER_ALIASES.get(prefix)
+    if provider_id is not None:
         fallback = _genai_price(name, prompt_tokens, provider_id=provider_id)
         if fallback is not None:
             return fallback
@@ -205,11 +205,13 @@ class Ledger:
         temporary.write_text(json.dumps(self._data, indent=1) + "\n", encoding="utf-8")
         temporary.replace(self.path)
 
+    def _spent_unlocked(self) -> float:
+        return sum(entry["usd"] for entry in self._data["entries"])
+
     @property
     def spent_usd(self) -> float:
         with self._locked():
-            pass
-        return sum(entry["usd"] for entry in self._data["entries"])
+            return self._spent_unlocked()
 
     @property
     def remaining_usd(self) -> float:
@@ -217,17 +219,18 @@ class Ledger:
 
     def begin_run(self, command: str, estimate_usd: float) -> str:
         """Refuse a run whose estimate does not fit the remaining budget minus the reserve."""
-        available = self.remaining_usd - self.reserve_usd
-        if estimate_usd > available:
-            raise BudgetExceeded(
-                f"{command}: estimated ${estimate_usd:.2f} exceeds the available "
-                f"${max(available, 0):.2f} (cap ${self.budget_usd:.2f}, spent "
-                f"${self.spent_usd:.2f}, reserve ${self.reserve_usd:.2f})."
-            )
-        self.run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:6]}"
         with self._locked():
+            spent = self._spent_unlocked()
+            available = self.budget_usd - spent - self.reserve_usd
+            if estimate_usd > available:
+                raise BudgetExceeded(
+                    f"{command}: estimated ${estimate_usd:.2f} exceeds the available "
+                    f"${max(available, 0):.2f} (cap ${self.budget_usd:.2f}, spent "
+                    f"${spent:.2f}, reserve ${self.reserve_usd:.2f})."
+                )
+            self.run_id = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:6]}"
             self._append_run(command, estimate_usd)
-        return self.run_id
+            return self.run_id
 
     def _append_run(self, command: str, estimate_usd: float) -> None:
         self._data["runs"].append(
@@ -242,9 +245,11 @@ class Ledger:
 
     def check(self, worst_case_usd: float = 0.0) -> None:
         """Abort before a call once the ledger has reached, or would cross, the hard cap."""
-        if self.spent_usd + worst_case_usd >= self.budget_usd:
+        with self._locked():
+            spent = self._spent_unlocked()
+        if spent + worst_case_usd >= self.budget_usd:
             raise BudgetExceeded(
-                f"Spending cap reached: spent ${self.spent_usd:.4f} of ${self.budget_usd:.2f}."
+                f"Spending cap reached: spent ${spent:.4f} of ${self.budget_usd:.2f}."
             )
 
     def record(self, model: str, role: str, usage: RequestUsage) -> float:
