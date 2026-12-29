@@ -104,6 +104,7 @@ from filo.telegram import (
     format_interventions,
     format_memory,
     format_sessions,
+    handle_debug_command,
 )
 from filo.wellbeing import trend_lines, wellbeing_command, wellbeing_offer
 
@@ -1923,12 +1924,16 @@ def _chat(session: ChatSession, store: MemoryStore) -> int:
             else None
         )
 
+        debug_mode = store.load_app_state().debug_mode
+
         def render(
             event: TurnStreamEvent,
             live_display: Live | None = live,
+            show_tools: bool = debug_mode,
         ) -> None:
             if event.kind is not TurnStreamKind.REPLY:
-                (live_display.console.print if live_display else print)(event.text)
+                if show_tools:
+                    (live_display.console.print if live_display else print)(event.text)
                 return
             if live_display:
                 live_display.update(f"filo> {event.text}", refresh=True)
@@ -2038,8 +2043,10 @@ def _chat_command(
             output("/case /memory [page] /sessions [page|id] /correct <id> <text>")
             output(
                 "/interventions [page] /forget <id> /recap [weeks] /wellbeing "
-                "/retry /crisis /end /quit"
+                "/debug [on|off] /retry /crisis /end /quit"
             )
+        elif name == "/debug":
+            output(handle_debug_command(store, argument))
         elif name == "/crisis":
             output(crisis_resources(session.locale))
         elif name == "/case":

@@ -151,6 +151,7 @@ class TelegramBot:
             ("privacy", "Data, providers and limits"),
             ("recap", "Your recent weeks, from your records"),
             ("wellbeing", "Optional WHO-5 wellbeing check"),
+            ("debug", "Toggle tool calls and turn records"),
             ("retry", "Send the last failed message again"),
             ("end", "Close the session"),
         ]
@@ -797,6 +798,7 @@ class TelegramChannel:
         before = self._durable_snapshot()
         draft_id = secrets.randbits(31) or 1
         last_draft_at = 0.0
+        debug_mode = self.config_store.load_app_state().debug_mode
         draft_retry_at = 0.0
         undelivered_tool_events: list[str] = []
         typing_stopped = threading.Event()
@@ -804,6 +806,8 @@ class TelegramChannel:
         def render(event: TurnStreamEvent) -> None:
             nonlocal last_draft_at, draft_retry_at
             if event.kind is not TurnStreamKind.REPLY:
+                if not debug_mode:
+                    return
                 formatted = _format_tool_event(event.text)
                 if undelivered_tool_events:
                     undelivered_tool_events.append(formatted)
@@ -840,14 +844,16 @@ class TelegramChannel:
                         print(f"Telegram plain draft delivery error: {fallback_error}")
 
         def queue_turn(turn: ChatTurn) -> None:
-            for tool_event in undelivered_tool_events:
-                send(tool_event)
+            if debug_mode:
+                for tool_event in undelivered_tool_events:
+                    send(tool_event)
             if turn.notice:
                 send(turn.notice)
             send(turn.text, rich=_safe_rich_markdown(turn.text))
-            changes = self._durable_changes(before)
-            if changes:
-                send(changes)
+            if debug_mode:
+                changes = self._durable_changes(before)
+                if changes:
+                    send(changes)
             if self._ephemeral or enqueue(rendered_at_epoch=epoch):
                 return
             # A local deletion landed while this reply was being written, and the
@@ -940,6 +946,7 @@ class TelegramChannel:
                 "/crisis — emergency resources, without a model reply\n"
                 "/recap [weeks] — recurring themes, what you tried, and what changed\n"
                 "/wellbeing — optional WHO-5 check and its trend\n"
+                "/debug [on|off] — toggle tool calls and per-turn memory records\n"
                 "/retry — send the last failed message again\n"
                 "/end — close and summarize the session\n\n"
                 "TRANSPARENCY\n"
@@ -970,6 +977,8 @@ class TelegramChannel:
             return wellbeing_command(
                 None, checks=self.store, settings=self.config_store, locale=self.session.locale
             )
+        if command == "/debug":
+            return handle_debug_command(self.config_store, argument)
         if command == "/end":
             closed = self.session.end()
             return (
@@ -1007,6 +1016,7 @@ class TelegramChannel:
             f"Recorded interventions: {len(interventions)}\n"
             f"Current focus: {formulation.accepted_focus or 'not set'}\n"
             f"Memory mode: {self.session.memory_mode.value}\n"
+            f"Debug mode: {'on' if state.debug_mode else 'off'}\n"
             "Semantic memory: "
             f"{'local and encrypted' if state.embedding_model else 'not configured'}"
         )
@@ -1041,8 +1051,9 @@ class TelegramChannel:
             "• Semantic retrieval uses a local model; it does not establish facts or evidence.\n"
             "• No person reads or monitors the chat.\n"
             "• The bot cannot contact help, locate you, or act outside the chat.\n"
-            "• Agent tool inputs and outputs are shown and retained in encrypted history.\n"
-            "• Any durable changes are disclosed after each reply.\n"
+            "• Agent tool inputs and outputs are retained in encrypted history and shown when "
+            "/debug is on.\n"
+            "• Durable changes are disclosed after each reply when /debug is on.\n"
             "• Internal prompts, tokens, and private reasoning are not shown.\n\n"
             "Asking in the chat to forget something you said stops it coming back in retrieval "
             "and summaries; the archive keeps it until local deletion. "
@@ -1121,6 +1132,26 @@ class TelegramChannel:
 
     def _unknown_command(self) -> str:
         return "Unknown command. Use /help."
+
+
+def handle_debug_command(store: MemoryStore, argument: str | None = None) -> str:
+    """Toggle or inspect whether tool calls and per-turn memory records appear in chat."""
+    state = store.load_app_state()
+    normalized = (argument or "").strip().casefold()
+    if normalized == "":
+        state.debug_mode = not state.debug_mode
+        store.save_app_state(state)
+    elif normalized in {"on", "true", "1"}:
+        state.debug_mode = True
+        store.save_app_state(state)
+    elif normalized in {"off", "false", "0"}:
+        state.debug_mode = False
+        store.save_app_state(state)
+    elif normalized != "status":
+        return "Usage: /debug [on|off|status]"
+    if state.debug_mode:
+        return "Debug mode is on. Tool calls and turn records will be shown."
+    return "Debug mode is off. Only replies will be shown."
 
 
 def format_case(store: MemoryStore) -> str:

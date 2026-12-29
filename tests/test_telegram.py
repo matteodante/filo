@@ -319,7 +319,10 @@ def test_transparency_commands_show_status_memory_case_and_privacy(
     assert "Telegram receives messages" in output
     assert "not end-to-end encrypted" in output
     assert "Local deletion cannot remove provider" in output
-    assert "Agent tool inputs and outputs are shown" in output
+    assert (
+        "Agent tool inputs and outputs are retained in encrypted history and shown when /debug"
+        in output
+    )
     assert "Internal prompts, tokens, and private reasoning are not shown" in output
     assert session.received == []
     assert store.session_transcript(active.id) == transcript_before
@@ -359,6 +362,7 @@ def test_normal_turn_discloses_committed_memory_change(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path)
     state = store.load_app_state()
     state.telegram_consent_version = "alpha-5"
+    state.debug_mode = True
     store.save_app_state(state)
     active = store.start_session()
 
@@ -398,6 +402,7 @@ def test_forgotten_claim_is_disclosed_by_id_without_its_content(tmp_path: Path) 
     store = MemoryStore(tmp_path)
     state = store.load_app_state()
     state.telegram_consent_version = "alpha-5"
+    state.debug_mode = True
     store.save_app_state(state)
     active = store.start_session()
     text = "my brother crashed the boat"
@@ -437,6 +442,7 @@ def test_normal_turn_sends_tool_input_and_output_before_reply(tmp_path: Path) ->
     store = MemoryStore(tmp_path)
     state = store.load_app_state()
     state.telegram_consent_version = "alpha-5"
+    state.debug_mode = True
     store.save_app_state(state)
 
     class ToolSession(FakeSession):
@@ -510,6 +516,7 @@ def test_bot_configures_commands_only_for_allowlisted_chat(
         "privacy",
         "recap",
         "wellbeing",
+        "debug",
         "retry",
         "end",
     }
@@ -936,6 +943,7 @@ def test_channel_retries_missing_tool_events_separately_without_duplicates(
     store = MemoryStore(tmp_path)
     state = store.load_app_state()
     state.telegram_consent_version = "alpha-5"
+    state.debug_mode = True
     store.save_app_state(state)
 
     class ToolSession(FakeSession):
@@ -1367,6 +1375,9 @@ def test_verbose_tool_trace_is_compacted_to_single_bounded_message(tmp_path: Pat
 
     bot = FakeBot()
     store = _consented(MemoryStore(tmp_path))
+    state = store.load_app_state()
+    state.debug_mode = True
+    store.save_app_state(state)
 
     class VerboseToolSession(FakeSession):
         def respond(
@@ -1383,6 +1394,59 @@ def test_verbose_tool_trace_is_compacted_to_single_bounded_message(tmp_path: Pat
     assert len(bot.messages) == 1
     assert len(bot.messages[0][1]) <= TOOL_TRACE_LIMIT
     assert bot.messages[0][1].startswith("TOOL OUTPUT · retrieve_case_context · success\n")
+
+
+def test_telegram_hides_tool_calls_and_turn_records_by_default_and_debug_toggles(
+    tmp_path: Path,
+) -> None:
+    bot = FakeBot()
+    store = _consented(MemoryStore(tmp_path))
+    active = store.start_session()
+
+    class ToolAndRecordSession(FakeSession):
+        def respond(
+            self, text: str, *, on_event: object | None = None, on_commit: object | None = None
+        ) -> ChatTurn:
+            message_id = store.save_turn(active, text, "Clean reply.", [])
+            store.add_user_reports(
+                [UserReport(kind=MemoryKind.PATTERN, content=text, evidence_quote=text)],
+                message_id,
+                text,
+            )
+            assert on_event is not None
+            on_event(TurnStreamEvent(TurnStreamKind.TOOL_INPUT, "TOOL INPUT · record_user_reports"))  # type: ignore[operator]
+            on_event(
+                TurnStreamEvent(TurnStreamKind.TOOL_OUTPUT, "TOOL OUTPUT · record_user_reports")
+            )  # type: ignore[operator]
+            on_event(TurnStreamEvent(TurnStreamKind.REPLY, "Clean reply."))  # type: ignore[operator]
+            return _committed(ChatTurn("Clean reply."), on_commit)
+
+    channel = TelegramChannel(bot, ToolAndRecordSession(), store, 42)  # type: ignore[arg-type]
+
+    # Default (debug_mode=False): only the assistant reply is sent.
+    channel.process_update(private_update(1, 42, "I often skip lunch when busy"))
+    assert bot.messages == []
+    assert bot.rich_messages == [(42, "Clean reply.")]
+
+    # Toggle on via /debug and verify traces + turn record appear.
+    channel.process_update(private_update(2, 42, "/debug"))
+    assert "Debug mode is on" in bot.messages[-1][1]
+    bot.messages.clear()
+    bot.rich_messages.clear()
+
+    channel.process_update(private_update(3, 42, "I also drink coffee too late"))
+    assert any(text.startswith("TOOL INPUT") for _, text in bot.messages)
+    assert any(text.startswith("TOOL OUTPUT") for _, text in bot.messages)
+    assert any("THIS TURN'S RECORD" in text for _, text in bot.messages)
+    assert bot.rich_messages == [(42, "Clean reply.")]
+
+    # Explicit /debug off disables traces again; invalid arg prints usage.
+    channel.process_update(private_update(4, 42, "/debug off"))
+    assert "Debug mode is off" in bot.messages[-1][1]
+    channel.process_update(private_update(5, 42, "/debug status"))
+    assert "Debug mode is off" in bot.messages[-1][1]
+    channel.process_update(private_update(6, 42, "/debug bogus"))
+    assert "Usage: /debug" in bot.messages[-1][1]
 
 
 def test_interventions_command_renders_if_then_plan(tmp_path: Path) -> None:

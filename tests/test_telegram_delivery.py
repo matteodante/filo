@@ -165,6 +165,7 @@ def _channel(
     store = MemoryStore(path)
     state = store.load_app_state()
     state.telegram_consent_version = CONSENT_VERSION
+    state.debug_mode = True
     store.save_app_state(state)
     session = ChatSession(
         _counting_model(model_calls),

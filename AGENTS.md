@@ -241,7 +241,9 @@ User -> CLI / Telegram -> Git-versioned protocol + skill catalog -> One Pydantic
   `protocol validate`. Interactive `chat` uses Textual >=8.2 (restoring <= 50 turns,
   `Markdown.get_stream()`, collapsible tool traces, multiline `ChatInput`, `CommandPalette`, `Esc`
   cancel, `Ctrl+Y` copy, usage/cache/cost bar, formatted memory views, background rollover
-  consolidation); `--plain` / non-TTY uses line fallback. `/crisis` prints static localized
+  consolidation); `--plain` / non-TTY uses line fallback. `/debug [on|off|status]` toggles tool
+  call traces and per-turn change summaries (default `off` in `AppState.debug_mode` so chat shows
+  only replies). `/crisis` prints static localized
   resources without consent, model call, or archiving; `/retry` resends in-memory `failed_text`
   (dropped on `/end`, reload, or deletion); `src/filo/failures.py` classifies provider errors
   without raw bodies.

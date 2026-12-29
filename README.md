@@ -209,8 +209,8 @@ filo doctor
 ```
 
 In chat: `/case`, `/memory [page]`, `/sessions [page|id]`, `/interventions [page]`,
-`/correct <id> <text>`, `/forget <id>`, `/recap [weeks]`, `/wellbeing`, `/retry`, `/crisis`, `/end`,
-`/help`, and `/quit`. The full-screen Textual terminal UI provides an auto-growing multiline input
+`/correct <id> <text>`, `/forget <id>`, `/recap [weeks]`, `/wellbeing`, `/debug [on|off]`, `/retry`,
+`/crisis`, `/end`, `/help`, and `/quit`. The full-screen Textual terminal UI provides an auto-growing multiline input
 (`Enter` sends, `Shift+Enter` or `Ctrl+J` adds a newline, `Up`/`Down` browse history, `Tab`
 completes slash commands), incremental Markdown streaming, collapsible tool traces, a
 `CommandPalette`, `Esc` mid-turn cancellation, `Ctrl+Y` to copy the latest reply, a token/cache/cost

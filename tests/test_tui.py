@@ -84,6 +84,9 @@ async def _wait_until_ready(app: FiloApp, pilot: Any, *, steps: int = 500) -> No
 
 def test_tui_loads_history_streams_markdown_collapsible_tools_and_usage(tmp_path: Path) -> None:
     store = MemoryStore(tmp_path)
+    state = store.load_app_state()
+    state.debug_mode = True
+    store.save_app_state(state)
     session = store.start_session()
     store.save_turn(session, "Earlier user message.", "**Earlier reply.**", [])
     app = FiloApp(FakeSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
@@ -609,6 +612,9 @@ def test_tui_pre_tool_streamed_text_is_removed_before_tool_collapsibles(tmp_path
             return ChatTurn("Final answer after tool.")
 
     store = MemoryStore(tmp_path)
+    state = store.load_app_state()
+    state.debug_mode = True
+    store.save_app_state(state)
     app = FiloApp(PreToolStreamSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
 
     async def scenario() -> None:
@@ -862,5 +868,22 @@ def test_tui_real_session_with_semantic_embedder_succeeds_on_running_event_loop(
             assert not list(app.query(".error"))
             reply = app.query(".assistant").last(Markdown).source
             assert "Semantic reply from async TUI." in reply
+
+    asyncio.run(scenario())
+
+
+def test_tui_hides_tool_collapsibles_when_debug_mode_is_off(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path)
+    app = FiloApp(FakeSession(store), store, lambda *_: False, lambda _error: "failed")  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        async with app.run_test() as pilot:
+            await pilot.click("#input")
+            await pilot.press(*"Quiet turn", "enter")
+            await _wait_until_ready(app, pilot)
+            assert list(app.query(Collapsible)) == []
+            assert list(app.query(".tool")) == []
+            reply = app.query(".assistant").last(Markdown).source
+            assert reply.endswith("**Streaming reply.**")
 
     asyncio.run(scenario())

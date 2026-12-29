@@ -651,7 +651,7 @@ def test_interactive_chat_prints_tool_input_and_output(
     state = store.load_app_state()
     state.consent_version = "alpha-4"
     store.save_app_state(state)
-    inputs = iter(["Please remember this.", "/quit"])
+    inputs = iter(["First message.", "/debug on", "Please remember this.", "/debug off", "/quit"])
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
 
     def respond(_: str, *, on_event: object) -> SimpleNamespace:
@@ -677,10 +677,13 @@ def test_interactive_chat_prints_tool_input_and_output(
     assert _chat(session, store) == 0  # type: ignore[arg-type]
 
     output = capsys.readouterr().out  # type: ignore[attr-defined]
-    assert "TOOL INPUT · record_user_reports" in output
+    # First turn ran with debug off, second with debug on -> tool trace printed exactly once.
+    assert output.count("TOOL INPUT · record_user_reports") == 1
     assert '"content": "detail"' in output
-    assert "TOOL OUTPUT · record_user_reports · success" in output
-    assert output.index("TOOL INPUT") < output.index("filo> Done.")
+    assert output.count("TOOL OUTPUT · record_user_reports · success") == 1
+    assert output.index("filo> Done.") < output.index("Debug mode is on.")
+    assert output.index("TOOL INPUT") < output.rindex("filo> Done.")
+    assert "Debug mode is off." in output
 
 
 def test_plain_chat_does_not_persist_rejected_draft_in_redirected_output(

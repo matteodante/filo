@@ -37,6 +37,7 @@ SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
     ("/interventions", "Show recorded interventions and outcomes"),
     ("/recap", "Summarize recent weeks from stored records"),
     ("/wellbeing", "Start or inspect the optional WHO-5 wellbeing check"),
+    ("/debug", "Toggle tool call traces (on/off)"),
     ("/retry", "Send the last failed message again"),
     ("/crisis", "Show emergency resources without calling a model"),
     ("/end", "Close and summarize the current session"),
@@ -599,17 +600,21 @@ class FiloApp(App[None]):
             await self._handle_reply_stream_event(event.text)
             self._refresh_running_status()
             return
+        if self._reply is not None:
+            await self._stop_reply_stream()
+            await self._reply.remove()
+            self._reply = None
+            self._streamed_reply_text = ""
+        if not self._settings_store.load_app_state().debug_mode:
+            self._active_tool_name = None
+            self._refresh_running_status()
+            return
         tool_name, title = _parse_tool_event(event)
         if event.kind is TurnStreamKind.TOOL_INPUT:
             self._active_tool_name = tool_name
         else:
             self._active_tool_name = None
         self._refresh_running_status()
-        if self._reply is not None:
-            await self._stop_reply_stream()
-            await self._reply.remove()
-            self._reply = None
-            self._streamed_reply_text = ""
         collapsible = Collapsible(
             Static(event.text, classes="tool-body", markup=False),
             title=title,

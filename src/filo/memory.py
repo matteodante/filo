@@ -362,6 +362,8 @@ class AppState(StrictModel):
     wellbeing_enabled: bool = False
     wellbeing_invited: bool = False
     wellbeing_offered_at: str | None = None
+    # Hide tool-call traces and per-turn change records in chat until opted in via /debug.
+    debug_mode: bool = False
 
 
 class EvidenceRef(StrictModel):
