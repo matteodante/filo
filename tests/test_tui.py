@@ -809,3 +809,58 @@ def test_tui_escape_does_not_show_cancelling_during_non_cancellable_slash_comman
             assert app.query(".notice").last(Static).content == "Completed /case"
 
     asyncio.run(scenario())
+
+
+def test_tui_real_session_with_semantic_embedder_succeeds_on_running_event_loop(
+    tmp_path: Path,
+) -> None:
+    from pydantic_ai import Embedder
+    from pydantic_ai.embeddings import EmbeddingModel, EmbeddingResult
+
+    class AsyncTestEmbeddingModel(EmbeddingModel):
+        @property
+        def model_name(self) -> str:
+            return "test-embed"
+
+        @property
+        def system(self) -> str:
+            return "test"
+
+        async def embed(
+            self,
+            inputs: str | Any,
+            *,
+            input_type: Any,
+            settings: Any = None,
+        ) -> EmbeddingResult:
+            items = [inputs] if isinstance(inputs, str) else list(inputs)
+            return EmbeddingResult(
+                embeddings=[[1.0, 0.0, 0.0, 0.0] for _ in items],
+                inputs=items,
+                input_type=input_type,
+                model_name=self.model_name,
+                provider_name=self.system,
+            )
+
+    embedder = Embedder(AsyncTestEmbeddingModel())
+    store = MemoryStore(tmp_path, embedding_model="sentence-transformers:test", embedder=embedder)
+
+    async def stream(_messages: list[Any], _info: Any):
+        yield "Semantic reply from async TUI."
+
+    session = ChatSession(FunctionModel(stream_function=stream), PACK, store, "en-US")
+    app = FiloApp(session, store, lambda *_: False, lambda error: f"ERR: {error}")
+
+    async def scenario() -> None:
+        # Calling retrieve_case_context directly inside a running event loop must also work.
+        ctx = store.retrieve_case_context("hello from event loop")
+        assert ctx is not None
+        async with app.run_test() as pilot:
+            await pilot.click("#input")
+            await pilot.press(*"Hello with semantic memory", "enter")
+            await _wait_until_ready(app, pilot)
+            assert not list(app.query(".error"))
+            reply = app.query(".assistant").last(Markdown).source
+            assert "Semantic reply from async TUI." in reply
+
+    asyncio.run(scenario())

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -2284,8 +2286,11 @@ class MemoryStore:
         unique_anchors = list(dict.fromkeys(_normalized(text) for text in anchor_texts if text))
         entry_anchors: dict[str, list[str]] = {}
         if unique_anchors and self._embedder is not None and self._embedding_model:
+            embedder = self._embedder
             try:
-                embeddings = self._embedder.embed_documents_sync(unique_anchors).embeddings
+                embeddings = self._run_embedding(
+                    lambda: embedder.embed_documents_sync(unique_anchors)
+                ).embeddings
             except Exception:
                 embeddings = []
             encoded_for_entry: list[str] = []
@@ -3604,10 +3609,13 @@ class MemoryStore:
         ]
 
     def _exceeds_forgotten_anchors(self, text: str, anchors: np.ndarray | None) -> bool:
-        if anchors is None or self._embedder is None:
+        embedder = self._embedder
+        if anchors is None or embedder is None:
             return False
         try:
-            vec = _unit(self._embedder.embed_documents_sync([text]).embeddings[0])
+            vec = _unit(
+                self._run_embedding(lambda: embedder.embed_documents_sync([text])).embeddings[0]
+            )
         except Exception:
             return False
         if vec is None or vec.size != anchors.shape[1]:
@@ -4467,8 +4475,19 @@ class MemoryStore:
             )
         }
 
+    @staticmethod
+    def _run_embedding[T](call: Callable[[], T]) -> T:
+        """Run a synchronous PydanticAI embedder call safely even inside a running event loop."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return call()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(call).result()
+
     def _query_vector(self, query: str) -> np.ndarray | None:
-        if not self._embedder or not self._embedding_model or not query.strip():
+        embedder = self._embedder
+        if not embedder or not self._embedding_model or not query.strip():
             return None
         cache_key = (self._embedding_model, _normalized(query).casefold())
         with self._cache_lock:
@@ -4477,7 +4496,9 @@ class MemoryStore:
                 self._query_vector_cache.move_to_end(cache_key)
                 return self._query_vector_cache[cache_key]
         try:
-            vector = _unit(self._embedder.embed_query_sync(query).embeddings[0])
+            vector = _unit(
+                self._run_embedding(lambda: embedder.embed_query_sync(query)).embeddings[0]
+            )
         except Exception as error:
             raise MemoryError(
                 "Semantic memory is unavailable. Run `filo setup` and try again."
@@ -4582,7 +4603,8 @@ class MemoryStore:
             if embed:
                 texts = texts_for(embed)
                 embed = [item for item in embed if item in texts]
-                result = embedder.embed_documents_sync([texts[item] for item in embed])
+                batch = [texts[item] for item in embed]
+                result = self._run_embedding(lambda: embedder.embed_documents_sync(batch))
                 rows_to_write = []
                 for entity_id, vector in zip(embed, result.embeddings, strict=True):
                     unit = _unit(vector)

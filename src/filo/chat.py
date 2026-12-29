@@ -645,7 +645,9 @@ class ChatSession:
             cancellation_token=cancellation_token,
             event_stream_handler=prepared.event_stream_handler,
         )
-        return self._finalize_turn(prepared, text, now, result, on_event, on_commit)
+        return await asyncio.to_thread(
+            self._finalize_turn, prepared, text, now, result, on_event, on_commit
+        )
 
     def _rollover_sync(self, session: SessionRecord, now: datetime | None) -> None:
         if self.defer_consolidation:
@@ -782,10 +784,10 @@ class ChatSession:
         *,
         cancellation_token: CancellationToken | None = None,
     ) -> _PreparedTurn:
-        draft = self._draft_turn(session, text, now)
+        draft = await asyncio.to_thread(self._draft_turn, session, text, now)
         if draft.needs_rollover:
             await self._rollover_async(session, now, cancellation_token=cancellation_token)
-            return self._prepare_after_rollover(text, now, on_event)
+            return await asyncio.to_thread(self._prepare_after_rollover, text, now, on_event)
         return self._build_prepared_turn(
             session,
             text,
