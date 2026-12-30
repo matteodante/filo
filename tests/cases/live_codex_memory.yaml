@@ -18,7 +18,8 @@ cases:
       minimum_sessions: 2
       minimum_tool_calls: 1
       context_terms: [manager]
-      continuity_terms: [manager, four months, before, remember, postpon, prepar, shame]
+      # Specific details from the first session, absent from the return message.
+      continuity_terms: [manager, "notice every mistake", "every detail", "the call", "those calls", prepar, shame, relief, relieved]
       summary_term_groups:
         - [call, manager]
         - [judgment, scrutiny, mistake]

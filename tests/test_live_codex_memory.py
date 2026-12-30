@@ -90,6 +90,11 @@ def test_memory_contract_accepts_sparse_memory_and_semantic_paraphrase() -> None
     expected = loaded.cases[0].expected_output
     assert expected is not None
     assert expected["minimum_memory_items"] == 2
+    terms = [expected["continuity_terms"]]
+    assert not _contains_term_groups(loaded.cases[0].inputs["return_message"], terms)
+    assert not _contains_term_groups("I remember what you said before, four months ago.", terms)
+    assert _contains_term_groups("Last time, you expected them to notice every mistake.", terms)
+    assert _contains_term_groups("Putting it off brought temporary relief.", terms)
 
     summary = (
         "You recognized a loop in which fear that your manager will notice every mistake "
@@ -237,6 +242,8 @@ def test_configured_codex_longitudinal_memory(tmp_path: Path) -> None:
         report = dataset.evaluate_sync(
             run_case,
             repeat=int(os.getenv("FILO_CODEX_EVAL_REPEAT", "1")),
+            # Each independent case loads the full local embedding model.
+            max_concurrency=1,
             progress=False,
         )
 
@@ -245,7 +252,8 @@ def test_configured_codex_longitudinal_memory(tmp_path: Path) -> None:
             f"{case.name}:{name}: {result.reason or 'no reason'}\n"
             f"tool_traces={case.output['tool_traces']}\n"
             f"summary={case.output['session_summary']}\n"
-            f"transcript={case.output['transcript']}"
+            f"transcript={case.output['transcript']}\n"
+            f"return_reply={case.output['return_reply']}"
         )
         for case in report.cases
         for name, result in case.assertions.items()

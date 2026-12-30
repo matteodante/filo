@@ -790,6 +790,8 @@ def test_long_gap_instruction_reorients_to_current_situation(tmp_path) -> None:
         if isinstance(message, ModelRequest)
     )
     assert "long gap" in instructions
+    assert "one relevant detail" in instructions
+    assert "check whether it still fits" in instructions
 
 
 def test_ai_reminder_is_due_periodically_in_long_sessions(tmp_path) -> None:

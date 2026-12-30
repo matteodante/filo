@@ -6,7 +6,12 @@ $UvReleaseUrl = "https://github.com/astral-sh/uv/releases/download/$UvVersion"
 $UvChecksumsSha256 = "1cfd77a068c4e174e435b41479f8c641fd8c040dab7b7574120f24469418865f"
 $UvLicenseUrl = "https://raw.githubusercontent.com/astral-sh/uv/5fa93ac02c84eea0a6dd6eb672562b94d79a75a6/LICENSE-MIT"
 $UvLicenseSha256 = "1cc45f0d9906624c92d834f7890c75f1f6fc6e5216743a8a26cb089dd0ca72b3"
-$FiloVersion = "v0.4.0"
+# Keep the public installer on its published tag while the next tag is being verified.
+if ($env:FILO_INSTALL_CANDIDATE -eq "1") {
+    $FiloVersion = "v0.5.0"
+} else {
+    $FiloVersion = "v0.4.0"
+}
 $SourceUrl = "https://github.com/matteodante/filo/archive/refs/tags/$FiloVersion.zip"
 
 if ($env:OS -ne "Windows_NT") {

@@ -9,7 +9,7 @@ assumptions before undertaking that activity; this update is not a new regulator
 
 **Status:** post-deadline maintainer assessment recorded; reopen before hosted or commercial
 distribution
-**Date:** 2026-12-29 (initially assessed 2026-07-24)
+**Date:** 2026-12-30 (initially assessed 2026-07-24)
 **Scope:** free, non-commercial, adult-only public alpha published by Matteo Dante
 
 This record applies the European Commission's final Article 50 guidance and the finalized 2026
@@ -69,23 +69,22 @@ a provider:
   setup and Telegram bot descriptions, Telegram `/status` (restating AI identity and no human
   monitoring), and periodic in-session AI reminder instructions (marked due by the runtime every
   20 turns or 3 hours).
-- **Article 50(2) machine-readable marking and statistical text watermarking** under the finalized
-  Code of Practice applies primarily to upstream generative model providers operating at generation
-  time and includes short-text exemptions (free-form text under roughly 200 tokens, where
-  statistical text watermarking is unreliable) alongside exclusions for source code and
-  machine-to-machine outputs. Filo is a self-hosted client wrapper that does not train, host, or
-  serve generative model weights; it passes replies from the user's chosen upstream or local model
-  without stripping provider-embedded statistical watermarks, and does not invent custom downstream
-  text markers.
+- **Article 50(2) machine-readable marking and detection.** The Commission's
+  [questions and answers](https://digital-strategy.ec.europa.eu/en/faqs/transparency-obligations-under-article-50-ai-act)
+  give narrow examples such as short sequences of symbols and exclusively machine-to-machine
+  output. This assessment assumes no blanket token-count exemption for ordinary conversation.
+  The Code is voluntary and addresses systems as well as models. Filo passes through generated
+  text from the chosen provider and adds no interoperable marking of its own. It has no evidence
+  that provider markings exist or survive formatting and delivery on either channel.
 
 Whether a self-hosted open-source client wrapper could still face residual downstream Article 50(2)
-marking duties for longer replies when paired with unwatermarked remote or local models is not
+marking duties when paired with remote or local models is not
 treated as a settled exemption. This assessment records the current technical alignment without
 claiming formal legal compliance.
 
 ## Release decision
 
-As of 2026-12-29, the narrow, free, single-adult-user self-hosted source alpha continues on these
+As of 2026-12-30, the narrow, free, single-adult-user self-hosted source alpha continues on these
 terms:
 
 - keep explicit Article 50(1) disclosures and periodic 20-turn / 3-hour AI reminders intact across

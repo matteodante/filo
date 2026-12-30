@@ -99,7 +99,7 @@ The canonical product and architecture facts are in [AGENTS.md](../AGENTS.md), t
 3. After the 2026-08-02 application date and 2026-12-02 transition deadline under the finalized
    2026 Code of Practice on Transparency of AI-Generated Content, does Article 50(2) impose any
    residual machine-readable text-marking obligation on this self-hosted client wrapper beyond
-   upstream model providers and short-text exemptions?
+   upstream model providers, including for short conversational replies?
 4. Are the current first-interaction disclosures sufficient for Article 50(1)?
 5. Do any prohibited-practice or high-risk classifications apply to the actual functionality or
    reasonably foreseeable use?

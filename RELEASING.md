@@ -202,7 +202,11 @@ Do not use generated release notes without human claim, privacy, safety, and lic
 1. Confirm the candidate commit and all required GitHub checks are green.
 2. Create and verify the signed tag.
 3. Publish a GitHub prerelease with source archives, built artifacts, checksums, and human notes.
-4. Test the documented installation path from the published release, not from a developer checkout.
+4. While preparing the tag, keep both default installer pins on the previous public release.
+   The temporary `FILO_INSTALL_CANDIDATE=1` selection is for verifying the new tag only.
+   After publication, promote both pins together by removing the staging conditional, verify
+   the default pin against the package version, and test the documented installation path
+   from the published release.
 5. Announce only to the controlled alpha audience and monitor technical, security, privacy, and
    behavioral reports on a best-effort basis.
 

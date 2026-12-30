@@ -14,7 +14,7 @@ this is not a live model recording.* [Static image](docs/assets/filo-demo.png) Â
 
 Formerly published as Therapist (v0.1â€“v0.3).
 
-[The story behind Filo: an AI that remembers you, and learns to forget](https://matteodante.it/en/blog/filo-memory)
+[Filo: an AI that remembers you, and learns to forget](https://matteodante.it/en/blog/filo-memory)
 covers why it exists, how its memory works for the person using it, and the study that made it simpler.
 
 > [!WARNING]
@@ -37,6 +37,10 @@ cannot override those terms. Read [the licensing guide](LICENSING.md) and
 [contribution process](CONTRIBUTING.md) and [CLA](CLA.md).
 
 ## Install
+
+**Upgrading from v0.4.0?** Stop Filo and its Telegram listener, then back up the entire
+data directory, including `memory.key`, before installing. The first open upgrades the database
+to `filo-2`. Older versions cannot open it. See the [v0.5.0 upgrade and rollback guide](docs/releases/v0.5.0.md).
 
 macOS or Linux:
 
@@ -209,8 +213,10 @@ filo doctor
 ```
 
 In chat: `/case`, `/memory [page]`, `/sessions [page|id]`, `/interventions [page]`,
-`/correct <id> <text>`, `/forget <id>`, `/recap [weeks]`, `/wellbeing`, `/debug [on|off]`, `/retry`,
-`/crisis`, `/end`, `/help`, and `/quit`. The full-screen Textual terminal UI provides an auto-growing multiline input
+`/correct <id> <text>`, `/forget <id>`, `/recap [weeks]`, `/wellbeing`, `/debug [on|off|status]`, `/retry`,
+`/crisis`, `/end`, `/help`, and `/quit`. Tool traces are hidden by default. Enabling debug can reveal
+sensitive details in the terminal and Telegram. The setting persists across both interfaces.
+The full-screen Textual terminal UI provides an auto-growing multiline input
 (`Enter` sends, `Shift+Enter` or `Ctrl+J` adds a newline, `Up`/`Down` browse history, `Tab`
 completes slash commands), incremental Markdown streaming, collapsible tool traces, a
 `CommandPalette`, `Esc` mid-turn cancellation, `Ctrl+Y` to copy the latest reply, a token/cache/cost

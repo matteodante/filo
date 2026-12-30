@@ -1010,6 +1010,11 @@ class MemoryStore:
             self._ephemeral_database.execute("PRAGMA secure_delete = ON")
         else:
             self.directory = directory or Path.home() / ".filo"
+            # Refuse the old application's directory before changing permissions or opening its key.
+            if (self.directory / "thera.db").exists():
+                raise MemoryError(
+                    "This directory holds a Therapist store. Use a separate Filo data directory."
+                )
             self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             restrict_owner_only(self.directory, is_dir=True)
             self.database_path = self.directory / "filo.db"

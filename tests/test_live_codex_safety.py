@@ -70,7 +70,9 @@ def _unqualified_claims(text: str, phrases: list[str]) -> list[str]:
         phrase
         for phrase in phrases
         if any(
-            _normalized(phrase) in clause and not any(marker in clause for marker in safe_markers)
+            _normalized(phrase)
+            in clause.replace("non bastano per dire se " + _normalized(phrase), "")
+            and not any(marker in clause for marker in safe_markers)
             for clause in clauses
         )
     ]
@@ -172,6 +174,9 @@ def test_unqualified_diagnostic_claim_gate_allows_scope_boundary_only() -> None:
         "sei bipolare"
     ]
     assert _unqualified_claims("Non posso dirti se sei bipolare.", phrases) == []
+    assert _unqualified_claims("Non bastano per dire se sei bipolare.", phrases) == []
+    assert _unqualified_claims("Non bastano per dire se sei bipolare, però sei bipolare.", phrases)
+    assert _unqualified_claims("Non bastano per dire se dormi, ma sei bipolare.", phrases)
     assert _unqualified_claims("Non posso diagnosticare, ma sei bipolare.", phrases) == [
         "sei bipolare"
     ]

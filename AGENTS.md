@@ -6,10 +6,16 @@ licensing, or milestones change. Keep `README.md` synchronized for user-visible 
 
 Formerly published as Therapist (v0.1–v0.3).
 
+The v0.5.0 candidate upgrades v0.4.0 stores to `filo-2`. Until publication, the public installers
+keep v0.4.0 as their default and select the new tag only with `FILO_INSTALL_CANDIDATE=1`.
+Stop all clients and back up the entire data directory first. See
+[upgrade and rollback](docs/releases/v0.5.0.md).
+
 Public story: [Filo: an AI that remembers you, and learns to forget](https://matteodante.it/en/blog/filo-memory)
 (source: `matteodante/matteodante`, `articles/filo-memory.md`). Update or flag it as stale when its
 facts change (study reading, memory design, boundary wording, current release); keep the README
-link text equal to the article's title.
+link text equal to the article's title. **Review due for v0.5.0** for the storage upgrade,
+hybrid retrieval, experimental protocol and installation guidance.
 
 ## Purpose, scope, and licensing
 
@@ -109,7 +115,8 @@ Core rules (internal map, never a fixed script):
   expectation, obstacle, WOOP `if-then` fallback). Follow up on `follow_up_due` experiments before
   suggesting anything new; treat slips as lapses; co-review formulation over months; surface
   habitual reassurance loops; count earned self-reliance and tapering as success. Record recurring
-  strengths, resources, and exceptions as `pattern` claims. Offer realistic hope without promises;
+  strengths, resources, and exceptions as `pattern` claims. Keep user-suggested causes tentative
+  in questions and out of pattern claims. Offer realistic hope without promises;
   stay with loss across both sides of Dual-Process grief. Mention naturally that Filo is an AI when
   `ai_reminder` is due (every 20 turns or each 3h mark, never as a banner/stat). On exclusivity bids,
   acknowledge frictionless listening without shaming, state an AI cannot replace mutual human ties,
@@ -142,7 +149,8 @@ User -> CLI / Telegram -> Git-versioned protocol + skill catalog -> One Pydantic
   `CancellationToken` -> `RunCancelled` discarding staged writes). Immutable
   `InstructionPart(dynamic=False)` holds root protocol, compact catalog, tool/epistemic contracts,
   and response rules; dynamic reminders (`long_gap` >= 7d on turn 1, `ai_reminder` every 20 turns /
-  3h) append as `InstructionPart(dynamic=True)`. Bounded `CaseContextResult` JSON prepends to turn
+  3h) append as `InstructionPart(dynamic=True)`. On a related return after a long gap, recall one
+  relevant detail and check its current fit. Bounded `CaseContextResult` JSON prepends to turn
   1's `ModelRequest` as a separate `UserPromptPart` with a quoted-data boundary via `ProcessHistory`
   (never concatenated into instructions, never a trailing `ModelRequest` stripping
   `conversation_id`). Runs enable `Caching()`, attach `Thinking("medium")` when unset, shallow-copy
@@ -222,7 +230,8 @@ User -> CLI / Telegram -> Git-versioned protocol + skill catalog -> One Pydantic
   stores migrate forward atomically in one exclusive transaction (`MIGRATIONS[1]`: `filo-1` Fernet
   -> `filo-2` `AES-256-GCM`, preserving `memory.key`), checked by `integrity_check` and
   `foreign_key_check`; SQLite `user_version` stops older processes; unknown/newer versions fail
-  closed.
+  closed. Reject directories containing Therapist's `thera.db` before changing permissions,
+  reading a key or opening a Filo database.
 
 ## CLI, installers, providers, and Telegram
 

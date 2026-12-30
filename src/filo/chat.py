@@ -1640,7 +1640,10 @@ class ChatSession:
                             "This is the first turn after a long gap. Check what is true now "
                             "rather than assuming earlier patterns still fit, and follow up on "
                             "the experiments in follow_up_due as the protocol says. Do not extend "
-                            "an old pattern to a new event without checking."
+                            "an old pattern to a new event without checking. If the user returns "
+                            "to a clearly related difficulty, briefly recall one relevant detail "
+                            "in their words and check whether it still fits. "
+                            "Skip unrelated history."
                         ),
                         dynamic=True,
                     )

@@ -39,6 +39,23 @@ from filo.memory import (
 )
 
 
+@pytest.mark.parametrize("with_key", [False, True])
+def test_therapist_directory_is_refused_before_any_changes(tmp_path, with_key):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir(mode=0o755)
+    (legacy / "thera.db").write_bytes(b"legacy store")
+    if with_key:
+        (legacy / "memory.key").write_bytes(b"legacy key")
+    before = {p.name: (p.read_bytes(), p.stat().st_mode) for p in legacy.iterdir()}
+    mode = legacy.stat().st_mode
+
+    with pytest.raises(MemoryError, match="Therapist store"):
+        MemoryStore(legacy)
+
+    assert {p.name: (p.read_bytes(), p.stat().st_mode) for p in legacy.iterdir()} == before
+    assert legacy.stat().st_mode == mode
+
+
 def _old_store(directory: Path) -> MemoryStore:
     """A current-generation store holding one archived turn."""
     store = MemoryStore(directory)
