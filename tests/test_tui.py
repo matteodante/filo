@@ -864,6 +864,9 @@ def test_tui_real_session_with_semantic_embedder_succeeds_on_running_event_loop(
         async with app.run_test() as pilot:
             await pilot.click("#input")
             await pilot.press(*"Hello with semantic memory", "enter")
+            # The real session runs retrieval and a durable commit on worker threads.
+            # Wait for the worker before checking that the UI processed its final message.
+            await asyncio.wait_for(app.workers.wait_for_complete(), timeout=30)
             await _wait_until_ready(app, pilot)
             assert not list(app.query(".error"))
             reply = app.query(".assistant").last(Markdown).source

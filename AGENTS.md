@@ -6,8 +6,8 @@ licensing, or milestones change. Keep `README.md` synchronized for user-visible 
 
 Formerly published as Therapist (v0.1–v0.3).
 
-The v0.5.0 candidate upgrades v0.4.0 stores to `filo-2`. Until publication, the public installers
-keep v0.4.0 as their default and select the new tag only with `FILO_INSTALL_CANDIDATE=1`.
+Both public installers on main pin the signed v0.5.0 prerelease. It upgrades v0.4.0 stores
+to `filo-2` on first open. There is no in-place downgrade.
 Stop all clients and back up the entire data directory first. See
 [upgrade and rollback](docs/releases/v0.5.0.md).
 

@@ -6,12 +6,7 @@ UV_RELEASE_URL="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}"
 UV_CHECKSUMS_SHA256="1cfd77a068c4e174e435b41479f8c641fd8c040dab7b7574120f24469418865f"
 UV_LICENSE_URL="https://raw.githubusercontent.com/astral-sh/uv/5fa93ac02c84eea0a6dd6eb672562b94d79a75a6/LICENSE-MIT"
 UV_LICENSE_SHA256="1cc45f0d9906624c92d834f7890c75f1f6fc6e5216743a8a26cb089dd0ca72b3"
-# Keep the public installer on its published tag while the next tag is being verified.
-if [ "${FILO_INSTALL_CANDIDATE:-}" = "1" ]; then
-    FILO_VERSION="v0.5.0"
-else
-    FILO_VERSION="v0.4.0"
-fi
+FILO_VERSION="v0.5.0"
 SOURCE_URL="https://github.com/matteodante/filo/archive/refs/tags/${FILO_VERSION}.tar.gz"
 
 case "$(uname -s)" in

@@ -15,18 +15,11 @@ def test_release_version_is_synchronized_across_installers() -> None:
     with (ROOT / "pyproject.toml").open("rb") as project_file:
         version = tomllib.load(project_file)["project"]["version"]
 
-    assert f'FILO_VERSION="v{version}"' in (ROOT / "install.sh").read_text()
-    assert f'$FiloVersion = "v{version}"' in (ROOT / "install.ps1").read_text()
-    assert f'__version__ = "{version}"' in (ROOT / "src/filo/__init__.py").read_text()
-
-
-def test_staged_installers_keep_the_published_channel_available() -> None:
     sh = (ROOT / "install.sh").read_text()
     ps1 = (ROOT / "install.ps1").read_text()
-    assert 'if [ "${FILO_INSTALL_CANDIDATE:-}" = "1" ]; then' in sh
-    assert 'if ($env:FILO_INSTALL_CANDIDATE -eq "1") {' in ps1
-    assert re.findall(r'^\s*FILO_VERSION="([^"]+)"', sh, re.M) == ["v0.5.0", "v0.4.0"]
-    assert re.findall(r'^\s*\$FiloVersion = "([^"]+)"', ps1, re.M) == ["v0.5.0", "v0.4.0"]
+    assert re.findall(r'^\s*FILO_VERSION="([^"]+)"', sh, re.M) == [f"v{version}"]
+    assert re.findall(r'^\s*\$FiloVersion = "([^"]+)"', ps1, re.M) == [f"v{version}"]
+    assert f'__version__ = "{version}"' in (ROOT / "src/filo/__init__.py").read_text()
 
 
 def test_uv_version_and_digests_are_synchronized_across_installers_ci_and_notices() -> None:

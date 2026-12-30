@@ -38,6 +38,9 @@ cannot override those terms. Read [the licensing guide](LICENSING.md) and
 
 ## Install
 
+Both installers below select [Filo v0.5.0](https://github.com/matteodante/filo/releases/tag/v0.5.0),
+the current experimental prerelease. Use the scripts from `main` to get this version.
+
 **Upgrading from v0.4.0?** Stop Filo and its Telegram listener, then back up the entire
 data directory, including `memory.key`, before installing. The first open upgrades the database
 to `filo-2`. Older versions cannot open it. See the [v0.5.0 upgrade and rollback guide](docs/releases/v0.5.0.md).
