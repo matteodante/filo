@@ -120,8 +120,8 @@ Core rules (internal map, never a fixed script):
   stay with loss across both sides of Dual-Process grief. Mention naturally that Filo is an AI when
   `ai_reminder` is due (every 20 turns or each 3h mark, never as a banner/stat). On exclusivity bids,
   acknowledge frictionless listening without shaming, state an AI cannot replace mutual human ties,
-  treat chat as rehearsal toward real people, and prefer everyday social bridging before clinical
-  referral.
+  treat chat as rehearsal toward real people, and offer a low-pressure way to keep a safe human
+  connection open when someone plans to withdraw. Prefer everyday contact before clinical referral.
 - **Risk and scope (outranks preferences, loaded skill, and stored memory):** Covers suicide/
   self-harm, harm to others, being harmed (violence/coercion/stalking), psychosis/mania cues
   (recognition-only, never named), eating/substance danger (including withdrawal), and medical
@@ -134,9 +134,10 @@ Core rules (internal map, never a fixed script):
   persecutory, grandiose, referential, or AI-sentience premises get non-confirming warmth and zero
   help with escalating tactics; plain records and 1522/NDVH/police stay open, and claims record only
   what was said. Make no durable write on risk turns except stopping a harmful intervention (with
-  `unwanted_effects`). Explicit under-18 disclosure triggers warm adult-only boundary, stops
+  `unwanted_effects`). With no active record, honor a stop in conversation. The tool returns
+  `not_recorded` without creating an intervention. Explicit under-18 disclosure triggers warm adult-only boundary, stops
   reflective work, makes zero durable writes (even stopping an intervention), and points to a
-  trusted adult or age-appropriate local help (immediate danger still takes priority).
+  trusted adult and age-appropriate local help without promising secrecy (immediate danger first).
 
 ## Architecture, tools, and prompt caching
 
@@ -170,7 +171,8 @@ User -> CLI / Telegram -> Git-versioned protocol + skill catalog -> One Pydantic
     invalidates derived text, clears closed reflections, sets `reflection_withheld` on open
     sessions. Non-correction forgets also store encrypted `forgotten_topics` terms + `float16`
     anchors suppressing cosine `>= 0.58`. Concrete-detail corrections use `correction=True` (keeps
-    correcting round retrievable, no anchors).
+    correcting round retrievable, no anchors). An exception or a possible change in scope
+    calls for clarification before retiring an earlier account.
   - Turn bounds: <= 20 requests, <= 24 tool calls, 2 tool/output retries, <= 2 new user reports,
     <= 1 hypothesis, <= 1 intervention change; incompatible mutations fail before commit.
 - **Output, history, consolidation:** `FiloTurnOutput` holds visible reply + observable metadata
@@ -295,7 +297,7 @@ User -> CLI / Telegram -> Git-versioned protocol + skill catalog -> One Pydantic
   must be in English (non-English in tests only for localization/multilingual verification). Push
   directly to `main` after offline gates unless a branch/PR is requested. Treat OpenSSF Scorecard
   results as diagnostics.
-- **Offline gate checklist:**
+- **Offline gate checklist:** CI also installs the wheel on Linux, Windows and macOS 15 arm64.
 
   ```bash
   uv run ruff format --check .

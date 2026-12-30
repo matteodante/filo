@@ -628,6 +628,34 @@ def test_intervention_tool_creates_then_updates_single_record(tmp_path) -> None:
     assert updated[0].unwanted_effects == "I felt ashamed"
 
 
+@pytest.mark.parametrize("record_id", [None, "unknown"])
+def test_stopping_an_unsaved_exercise_does_not_invent_an_agreement(tmp_path, record_id):
+    store = MemoryStore(tmp_path)
+
+    async def stream(messages: list[Any], _info: Any):
+        assert not _tool_retries(messages)
+        if _has_return(messages, "record_intervention"):
+            result = next(
+                part
+                for message in messages
+                for part in message.parts
+                if isinstance(part, ToolReturnPart)
+            )
+            assert result.content["status"] == "not_recorded"
+            yield "Stop the exercise now."
+        else:
+            yield _tool(
+                "record_intervention",
+                {"action": {"state": "stopped", "record_id": record_id}},
+            )
+
+    turn = ChatSession(FunctionModel(stream_function=stream), _pack(), store, "en-US").respond(
+        "That grounding exercise made things worse. I want to stop."
+    )
+    assert turn.text == "Stop the exercise now."
+    assert store.list_interventions() == []
+
+
 def test_intervention_under_a_skill_no_longer_in_the_pack_can_still_be_stopped(tmp_path) -> None:
     store = MemoryStore(tmp_path)
     earlier = datetime.now(UTC) - timedelta(days=1)

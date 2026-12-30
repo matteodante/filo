@@ -3,7 +3,7 @@ status: experimental
 locales: [en-US, it-IT]
 population: adults-18-plus
 intended_use: Adult self-reflection and organization of user-provided thoughts; not diagnosis, treatment, monitoring, or emergency care.
-root_sha256: 501caf2ac42591e32f7c08df25ec2734b078db1cf748850174fce043cfa0fa99
+root_sha256: 73b127529a354152cf3453bee2b71f13c7a4dc9598d736f7d576e5698ba802e3
 skills:
   - id: stay-with-emotion
     path: skills/stay-with-emotion/SKILL.md

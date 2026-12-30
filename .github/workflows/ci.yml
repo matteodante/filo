@@ -65,7 +65,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        # Exercise macOS 15 arm64 independently of latest-image rollouts.
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out repository

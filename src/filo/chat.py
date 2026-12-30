@@ -977,9 +977,10 @@ class ChatSession:
             """Forget earlier conversation content the user asks you to forget, or has corrected.
 
             Use when the current message asks to forget, drop, or stop bringing up something said
-            before, or corrects or retracts a concrete detail the user gave earlier (set
-            correction to true). request_quote is the exact current-message wording of the
-            request or correction. Provide up to five exact earlier user quotes (at least three
+            before, or explicitly corrects or retracts a concrete detail (set correction to true).
+            A possible exception or change in circumstances is not a retraction. Preserve both
+            accounts, say what is unclear and ask how they fit. Quote the current request or
+            correction exactly in request_quote. Give up to five earlier user quotes (three or more
             words each), and/or specific `round_ids` from `relevant_excerpts` in available case
             context, and/or concrete `topic_terms` from the request or earlier user messages to
             cover sibling rounds across sessions. Every matched round is suppressed from retrieval,
@@ -1310,10 +1311,24 @@ class ChatSession:
         ) -> dict[str, str]:
             """Stage one intervention lifecycle update, outcome, or unwanted effect per turn.
 
+            Stop only an existing record by ID. With no matching record, respect the user's stop
+            in conversation without calling this tool or claiming a change to stored data.
             A new record is offered or agreed and needs skill and description. Agreement and every
             update need consent_evidence_quote, an exact span of the current user message that
             keeps what the user declined. Updates may omit skill and description to keep them.
             """
+            if (
+                action.state is InterventionState.STOPPED
+                and not ctx.deps.active_interventions
+                and not ctx.deps.memory.list_interventions(active_only=True)
+            ):
+                # The person can stop an exercise even if it was never saved. Never manufacture
+                # an agreement or exhaust tool retries looking for a record that cannot exist.
+                _record_tool_call(ctx.deps.actions, "record_intervention")
+                return {
+                    "status": "not_recorded",
+                    "reason": "No active record. Stop the exercise in your reply. Do not retry.",
+                }
             # Only a new record needs a skill in the current pack: an update keeps the record's
             # own skill, which an older pack may have named, so stopping it always stays possible.
             if action.record_id is None:
@@ -1586,10 +1601,11 @@ class ChatSession:
             mode = (
                 "Record durable state when it would matter in a later conversation: a recurring "
                 "pattern or stated preference of the user's, a hypothesis worth revisiting, a "
-                "correction, a reusable preference about how to talk, a support choice, or an "
-                "intervention offered, agreed, tried, or stopped. The conversation itself is "
-                "archived and retrieved, so concrete details of the user's life need no record. "
-                "Each write tool states its own evidence rules."
+                "correction, a reusable process preference, a support choice, or an intervention. "
+                "When reports seem to conflict, preserve both. Name the uncertainty explicitly "
+                "and ask what each covers before assuming a distinction or making a correction. "
+                "Chats are retrievable, so concrete details of the user's life need no record. "
+                "Follow each tool's evidence rules."
             )
         return (
             self.protocol.root_instructions

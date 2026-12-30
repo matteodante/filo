@@ -225,7 +225,9 @@ status bar, formatted memory views, and background rollover consolidation. The T
 expired sessions while idle, pauses typing once a draft streams, and handles Bot API 10.2
 `stopped_message_generation` updates; its memory views are read-only, and correcting or
 forgetting by ID, login, export, and deletion stay in the local CLI. Asking in the conversation to
-correct or forget something works in both.
+correct or forget something works in both. Filo is instructed to clarify apparent exceptions
+before retiring earlier information. If you ask to stop an exercise with no active record,
+Filo can respond without creating an intervention record.
 
 `filo setup` labels provider tiers explicitly. The sole release-cleared first-alpha support claim
 is **Tier 1 (Evaluated Alpha)**: a personal ChatGPT Plus/Pro account through the experimental
